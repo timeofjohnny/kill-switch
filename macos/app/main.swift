@@ -44,6 +44,8 @@ final class KillSwitchStore: ObservableObject {
     @Published var stateKind: KSStateKind = .loading
     @Published var status: KSStatus?
     @Published var bootEnabled: Bool = false
+    @Published var directDomains: [String] = []
+    @Published var directNotice: String?
     @Published var isBusy: Bool = false
     @Published var busyLabel: String = ""
     @Published var lastUpdated: String = "—"
@@ -185,7 +187,205 @@ final class KillSwitchStore: ObservableObject {
         return f
     }()
 
+    var directDomainsFileURL: URL {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let hubRulesDir = home.appendingPathComponent("vpn-hub/rules")
+        let hubFile = hubRulesDir.appendingPathComponent("direct-domains.txt")
+        if FileManager.default.fileExists(atPath: hubFile.path) || FileManager.default.fileExists(atPath: hubRulesDir.path) {
+            return hubFile
+        }
+        return home.appendingPathComponent("Library/Application Support/vpn-ks/direct-domains.txt")
+    }
+
+    var directDomainsDisplayPath: String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let full = directDomainsFileURL.path
+        return full.hasPrefix(home) ? "~" + full.dropFirst(home.count) : full
+    }
+
+    var vpnHubBuildScriptPath: String? {
+        let p = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("vpn-hub/scripts/build_config.py").path
+        return FileManager.default.fileExists(atPath: p) ? p : nil
+    }
+
+    func loadDirectDomains() {
+        let url = directDomainsFileURL
+        guard let content = try? String(contentsOf: url, encoding: .utf8) else {
+            directDomains = []
+            return
+        }
+        var seen = Set<String>()
+        var result: [String] = []
+        for rawLine in content.components(separatedBy: .newlines) {
+            let clean = rawLine.components(separatedBy: "#").first?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased() ?? ""
+            if !clean.isEmpty && !seen.contains(clean) {
+                seen.insert(clean)
+                result.append(clean)
+            }
+        }
+        directDomains = result
+    }
+
+    static func normalizeDomain(_ raw: String) -> String? {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if s.isEmpty { return nil }
+        if let range = s.range(of: "://") {
+            s = String(s[range.upperBound...])
+        }
+        if let slash = s.firstIndex(of: "/") {
+            s = String(s[..<slash])
+        }
+        if let query = s.firstIndex(of: "?") {
+            s = String(s[..<query])
+        }
+        if let colon = s.firstIndex(of: ":") {
+            s = String(s[..<colon])
+        }
+        while s.hasPrefix("*.") { s = String(s.dropFirst(2)) }
+        while s.hasPrefix("+.") { s = String(s.dropFirst(2)) }
+        while s.hasPrefix(".") { s = String(s.dropFirst()) }
+        if s.hasPrefix("www.") && s.count > 4 {
+            s = String(s.dropFirst(4))
+        }
+        while s.hasSuffix(".") { s = String(s.dropLast()) }
+        guard s.contains("."), s.count >= 4, s.count <= 253 else { return nil }
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789.-")
+        guard s.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return nil }
+        if s.contains("..") || s.hasPrefix("-") || s.hasSuffix("-") { return nil }
+        let labels = s.split(separator: ".")
+        guard labels.count >= 2, let tld = labels.last, tld.count >= 2 else { return nil }
+        return s
+    }
+
+    private func writeDirectDomainsFile(_ domains: [String]) throws {
+        let url = directDomainsFileURL
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        var headerComments: [String] = []
+        if let existing = try? String(contentsOf: url, encoding: .utf8) {
+            for line in existing.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("#") {
+                    headerComments.append(line)
+                }
+            }
+        }
+        if headerComments.isEmpty {
+            headerComments = [
+                "# Domains routed directly (DIRECT, bypassing VPN), one per line.",
+                "# Managed by VPN Kill Switch.",
+            ]
+        }
+        var outLines = headerComments
+        if !outLines.isEmpty {
+            outLines.append("")
+        }
+        outLines.append(contentsOf: domains)
+        let text = outLines.joined(separator: "\n") + "\n"
+        try text.write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    func addDirectDomain(_ rawInput: String) -> String? {
+        guard !isBusy else { return nil }
+        guard let domain = Self.normalizeDomain(rawInput) else {
+            return L("Enter a valid domain (e.g. example.com)", "Введите корректный домен (например, sberbank.ru)")
+        }
+        if directDomains.contains(domain) {
+            return L("Already in list: \(domain)", "Домен уже есть в списке: \(domain)")
+        }
+        var updated = directDomains
+        updated.append(domain)
+        applyDirectDomainsUpdate(updated)
+        return nil
+    }
+
+    func removeDirectDomain(_ domain: String) {
+        guard !isBusy else { return }
+        let updated = directDomains.filter { $0 != domain }
+        applyDirectDomainsUpdate(updated)
+    }
+
+    private func applyDirectDomainsUpdate(_ updated: [String]) {
+        do {
+            try writeDirectDomainsFile(updated)
+        } catch {
+            errorMessage = error.localizedDescription
+            return
+        }
+        directDomains = updated
+        directNotice = nil
+        isBusy = true
+        busyLabel = L("Updating rules & pf…", "Обновляю правила и pf…")
+        errorMessage = nil
+        onStateChange?()
+
+        let buildScript = vpnHubBuildScriptPath
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            var rebuiltHub = false
+            var buildErr: String? = nil
+
+            if let script = buildScript {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+                proc.arguments = ["python3", script, "--providers-only"]
+                var env = ProcessInfo.processInfo.environment
+                env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+                for k in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"] {
+                    env.removeValue(forKey: k)
+                }
+                proc.environment = env
+                let errPipe = Pipe()
+                proc.standardOutput = Pipe()
+                proc.standardError = errPipe
+                do {
+                    try proc.run()
+                    proc.waitUntilExit()
+                    if proc.terminationStatus == 0 {
+                        rebuiltHub = true
+                    } else {
+                        let es = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                        buildErr = es.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                } catch {
+                    buildErr = error.localizedDescription
+                }
+            }
+
+            DispatchQueue.main.async {
+                self.runHelper(["sync"]) { [weak self] res in
+                    guard let self = self else { return }
+                    self.isBusy = false
+                    self.busyLabel = ""
+                    if let be = buildErr, !be.isEmpty {
+                        self.errorMessage = "build_config.py: \(be)"
+                    } else if res.exitCode != 0 {
+                        let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                        self.errorMessage = msg.isEmpty
+                            ? L("pf sync failed (exit \(res.exitCode))", "Ошибка синхронизации pf (код \(res.exitCode))")
+                            : msg
+                    } else if rebuiltHub {
+                        self.directNotice = L(
+                            "Saved, configs updated & pf synced. Reconnect Clash Mi to apply routing.",
+                            "Сохранено, конфиги и pf обновлены. Переподключите Connect в Clash Mi."
+                        )
+                    } else {
+                        self.directNotice = L(
+                            "Saved & synced to pf (<vpn_direct>).",
+                            "Сохранено и синхронизировано с pf (<vpn_direct>)."
+                        )
+                    }
+                    self.refresh(silent: true)
+                }
+            }
+        }
+    }
+
     func refresh(silent: Bool = false) {
+        loadDirectDomains()
         if !silent {
             errorMessage = nil
         }
@@ -414,6 +614,7 @@ final class KillSwitchStore: ObservableObject {
 
 struct ContentView: View {
     @ObservedObject var store: KillSwitchStore
+    @State private var showDirectDomains: Bool = false
 
     var body: some View {
         VStack(spacing: 14) {
@@ -479,6 +680,9 @@ struct ContentView: View {
         }
         .padding(18)
         .frame(width: 344)
+        .sheet(isPresented: $showDirectDomains) {
+            DirectDomainsSheet(store: store)
+        }
     }
 
     private var heroHeader: some View {
@@ -601,18 +805,41 @@ struct ContentView: View {
     }
 
     private var secondaryActionsRow: some View {
-        Button {
-            store.syncServers()
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "arrow.triangle.2.circlepath")
-                Text(L("Sync Server IPs", "Обновить IP (Sync)"))
+        VStack(spacing: 8) {
+            Button {
+                store.syncServers()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                    Text(L("Sync Server IPs", "Обновить IP (Sync)"))
+                }
+                .frame(maxWidth: .infinity)
             }
-            .frame(maxWidth: .infinity)
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+            .disabled(store.isBusy)
+
+            Button {
+                store.directNotice = nil
+                store.loadDirectDomains()
+                showDirectDomains = true
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "globe")
+                    Text(L("Direct Domains", "Исключения доменов"))
+                    Spacer()
+                    Text("\(store.directDomains.count)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
         }
-        .buttonStyle(.bordered)
-        .controlSize(.regular)
-        .disabled(store.isBusy)
     }
 
     private var setupCard: some View {
@@ -714,6 +941,139 @@ struct ContentView: View {
         case .partial: return "PARTIAL"
         case .needsSetup: return "SETUP"
         case .loading: return "…"
+        }
+    }
+}
+
+struct DirectDomainsSheet: View {
+    @ObservedObject var store: KillSwitchStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var inputText: String = ""
+    @State private var validationError: String? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L("Direct Domains (Bypass VPN)", "Исключения доменов (DIRECT)"))
+                        .font(.headline)
+                    Text(store.directDomainsDisplayPath)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer()
+                Button(L("Done", "Готово")) {
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+            }
+
+            HStack(spacing: 8) {
+                TextField(L("example.com", "sberbank.ru"), text: $inputText)
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(store.isBusy)
+                    .onSubmit {
+                        submitDomain()
+                    }
+                Button(L("Add", "Добавить")) {
+                    submitDomain()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(store.isBusy || inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+
+            if let verr = validationError {
+                Text(verr)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            if store.isBusy {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(store.busyLabel)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else if let notice = store.directNotice {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                        .font(.caption)
+                    Text(notice)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            if store.directDomains.isEmpty {
+                VStack(spacing: 6) {
+                    Image(systemName: "globe")
+                        .font(.title2)
+                        .foregroundStyle(.tertiary)
+                    Text(L("No direct domains yet", "Пока нет исключений"))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Text(L(
+                        "Domains added here bypass VPN and are synced to pf <vpn_direct> automatically.",
+                        "Добавленные домены идут напрямую (DIRECT) и автоматически попадают в pf."
+                    ))
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(16)
+                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(store.directDomains, id: \.self) { domain in
+                            HStack {
+                                Text(domain)
+                                    .font(.system(.subheadline, design: .monospaced))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer()
+                                Button {
+                                    store.removeDirectDomain(domain)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help(L("Remove \(domain)", "Удалить \(domain)"))
+                                .disabled(store.isBusy)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            if domain != store.directDomains.last {
+                                Divider().padding(.leading, 10)
+                            }
+                        }
+                    }
+                }
+                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .stroke(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 1)
+                )
+            }
+        }
+        .padding(16)
+        .frame(width: 360, height: 360)
+    }
+
+    private func submitDomain() {
+        validationError = store.addDirectDomain(inputText)
+        if validationError == nil {
+            inputText = ""
         }
     }
 }

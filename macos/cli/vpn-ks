@@ -261,15 +261,20 @@ def do_sync() -> Tuple[Set[str], Set[str]]:
     # 3. Optional AdGuard VPN macOS endpoints (if installed)
     vpn_hosts |= extract_adguard_endpoints()
 
-    # 4. DIRECT domains (custom list + optional vpn-hub merged list + Clash profile DIRECT rules)
+    # 4. DIRECT domains (custom list + optional vpn-hub rules & merged list + Clash profile DIRECT rules)
     direct_hosts: Set[str] = set()
-    for dfile in (CUSTOM_DIRECT_FILE, OPTIONAL_HUB_DIR / ".generated" / "direct-domains-merged.txt"):
+    for dfile in (
+        CUSTOM_DIRECT_FILE,
+        OPTIONAL_HUB_DIR / "rules" / "direct-domains.txt",
+        OPTIONAL_HUB_DIR / ".generated" / "direct-domains-merged.txt",
+    ):
         if dfile.exists():
             for line in dfile.read_text(encoding="utf-8", errors="ignore").splitlines():
-                h = line.strip()
-                if h and not h.startswith("#"):
+                h = line.split("#", 1)[0].strip().lower()
+                if h:
                     direct_hosts.add(h)
-                    direct_hosts.add(f"www.{h}")
+                    if not h.startswith("www."):
+                        direct_hosts.add(f"www.{h}")
 
     for profiles_dir in (VERGE_DATA_DIR / "profiles", CLASH_MI_DIR / "profiles"):
         if profiles_dir.exists():

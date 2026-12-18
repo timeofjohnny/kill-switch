@@ -35,7 +35,8 @@ open "/Applications/VPN Kill Switch.app"
 1. Open **VPN Kill Switch** from `/Applications`, Spotlight, or Dock.
 2. Click **One-Click Setup (Admin Password)** inside the window and authenticate once with macOS password / Touch ID.
    - This installs a root-owned helper at `/usr/local/libexec/vpn-ks` (`root:wheel`, `0755`), symlinks `/usr/local/bin/vpn-ks`, and writes a `visudo`-validated rule at `/etc/sudoers.d/kill-switch` allowing passwordless `on`, `off`, `status`, `status --json`, `sync`, `boot-enable`, and `boot-disable` **only** on that root-owned file.
-3. Toggle the Kill Switch on/off, enable **Enable on Mac Startup**, or sync server IPs in **1 click without a password**.
+3. Toggle the Kill Switch on/off, enable **Enable on Mac Startup**, manage **Direct Domains (Bypass VPN)**, or sync server IPs in **1 click without a password**.
+   - **Direct Domains** lets you add/remove bypass domains right inside the app (auto-normalizing URLs, saving to `~/Library/Application Support/vpn-ks/direct-domains.txt` or `~/vpn-hub/rules/direct-domains.txt` if present, rebuilding providers if applicable, and immediately syncing `<vpn_direct>` in `pf`).
    - **Enable on Mac Startup** installs a lightweight, zero-network `LaunchDaemon` (`/Library/LaunchDaemons/com.killswitch.vpn.boot.plist`, associated with `VPN Kill Switch.app` in macOS Login Items) that arms `pf` offline at early boot from cached `/etc/pf.anchors/` tables, self-heals `/etc/pf.conf` after macOS updates, and guards against boot races with Apple's `com.apple.pfctl`.
    - Works as a regular Dock/Spotlight window (ideal for notched MacBooks with limited menu bar space), with an optional **Menu Bar Icon** toggle right inside the window.
    - Dynamic Liquid Glass Dock icon reflects live status (emerald-cyan lock = LOCKED, gold-cyan `!` = Setup/Partial, dark slate slash = OFF) with **0.0% idle CPU** (pure kernel `kqueue` watcher, no background polling timer).
