@@ -260,6 +260,26 @@ final class KillSwitchStore: ObservableObject {
         return s
     }
 
+    private static let multiPartSuffixes: Set<String> = [
+        "co.uk", "org.uk", "gov.uk", "ac.uk", "me.uk",
+        "com.ua", "org.ua", "net.ua", "gov.ua", "in.ua",
+        "gov.ru", "spb.ru", "msk.ru", "com.ru", "org.ru", "net.ru", "pp.ru",
+        "com.kz", "org.kz", "gov.kz", "edu.kz",
+        "com.tr", "com.au", "com.br", "co.jp", "co.kr", "com.cn", "com.hk", "com.tw",
+        "eu.org", "github.io", "pages.dev", "workers.dev", "vercel.app", "netlify.app",
+    ]
+
+    /// Returns the parent registrable root domain if `domain` is a subdomain (e.g. `hd.kinopoisk.ru` -> `kinopoisk.ru`),
+    /// or `nil` if `domain` is already a root domain.
+    static func rootDomainIfSubdomain(_ domain: String) -> String? {
+        let parts = domain.split(separator: ".").map(String.init)
+        guard parts.count >= 3 else { return nil }
+        let lastTwo = "\(parts[parts.count - 2]).\(parts[parts.count - 1])"
+        let rootCount = multiPartSuffixes.contains(lastTwo) ? 3 : 2
+        guard parts.count > rootCount else { return nil }
+        return parts.suffix(rootCount).joined(separator: ".")
+    }
+
     private func writeDirectDomainsFile(_ domains: [String]) throws {
         let url = directDomainsFileURL
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -951,6 +971,15 @@ struct DirectDomainsSheet: View {
     @State private var inputText: String = ""
     @State private var validationError: String? = nil
 
+    private var parsedInput: String? {
+        KillSwitchStore.normalizeDomain(inputText)
+    }
+
+    private var suggestedRoot: String? {
+        guard let d = parsedInput else { return nil }
+        return KillSwitchStore.rootDomainIfSubdomain(d)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -975,13 +1004,53 @@ struct DirectDomainsSheet: View {
                     .textFieldStyle(.roundedBorder)
                     .disabled(store.isBusy)
                     .onSubmit {
-                        submitDomain()
+                        submitDefault()
                     }
                 Button(L("Add", "Добавить")) {
-                    submitDomain()
+                    submitDefault()
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(store.isBusy || inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+
+            if let sub = parsedInput, let root = suggestedRoot {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(L(
+                        "Subdomain detected — choose scope:",
+                        "Обнаружен поддомен — выберите охват:"
+                    ))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                    HStack(spacing: 6) {
+                        Button {
+                            submitSpecific(root)
+                        } label: {
+                            Text(L("\(root) (+ all subdomains)", "\(root) (+ все поддомены)"))
+                                .font(.caption)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(store.isBusy)
+
+                        Button {
+                            submitSpecific(sub)
+                        } label: {
+                            Text(L("Only \(sub)", "Только \(sub)"))
+                                .font(.caption)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(store.isBusy)
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
             }
 
             if let verr = validationError {
@@ -1070,8 +1139,14 @@ struct DirectDomainsSheet: View {
         .frame(width: 360, height: 360)
     }
 
-    private func submitDomain() {
-        validationError = store.addDirectDomain(inputText)
+    private func submitDefault() {
+        // When a subdomain is pasted (e.g. hd.kinopoisk.ru), Enter/Add defaults to root domain (+ all subdomains).
+        let target = suggestedRoot ?? inputText
+        submitSpecific(target)
+    }
+
+    private func submitSpecific(_ value: String) {
+        validationError = store.addDirectDomain(value)
         if validationError == nil {
             inputText = ""
         }
