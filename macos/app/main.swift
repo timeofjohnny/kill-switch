@@ -540,9 +540,10 @@ final class KillSwitchStore: ObservableObject {
             if related[ev.root] == nil, let live = liveSuggestionSource[ev.root], attributionRoots.contains(live) {
                 related[ev.root] = live
             }
-            // Signal 3: Same-browser timestamp proximity (±12s) with a DIRECT domain request
+            // Signal 3: Tight same-browser timestamp proximity (±2s) with a DIRECT warning event
+            // (Only fires when two brand-new domains fail together on first open; never triggers on working background tabs)
             if related[ev.root] == nil, let sec = ev.seconds {
-                var bestDist = 13
+                var bestDist = 3
                 var bestRoot: String? = nil
                 for de in directEvents {
                     if let db = de.browser, db != ev.browser { continue }
@@ -705,15 +706,8 @@ final class KillSwitchStore: ObservableObject {
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let conns = obj["connections"] as? [[String: Any]] else { return }
             let dialP24 = dialIP.flatMap { Self.ipv4Prefix24($0) }
-            let isoFrac = ISO8601DateFormatter()
-            isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            let isoBasic = ISO8601DateFormatter()
-            isoBasic.formatOptions = [.withInternetDateTime]
-            let nowDate = Date()
-
             var ipMatch: String? = nil
             var p24Match: String? = nil
-            var recentBrowserMatch: (owner: String, start: Date)? = nil
 
             for c in conns {
                 guard let chains = c["chains"] as? [String], chains.contains("DIRECT"),
@@ -730,19 +724,10 @@ final class KillSwitchStore: ObservableObject {
                 if let dp24 = dialP24, let cp24 = Self.ipv4Prefix24(dstIP), cp24 == dp24 {
                     p24Match = owner
                 }
-                // Only attribute by browser if the DIRECT connection was opened within the last 10s
-                // (never blame long-lived idle background tabs!)
-                let proc = (meta["process"] as? String) ?? ""
-                if Self.friendlyBrowserName(from: proc) == browser,
-                   let startStr = c["start"] as? String,
-                   let startDate = isoFrac.date(from: startStr) ?? isoBasic.date(from: startStr),
-                   abs(nowDate.timeIntervalSince(startDate)) <= 10.0 {
-                    if recentBrowserMatch == nil || startDate > recentBrowserMatch!.start {
-                        recentBrowserMatch = (owner, startDate)
-                    }
-                }
             }
-            guard let matched = ipMatch ?? p24Match ?? recentBrowserMatch?.owner else { return }
+            // Only attribute from live /connections on objective IP or /24 subnet match
+            // (never guess by browser alone — background SPA tabs poll every few seconds!)
+            guard let matched = ipMatch ?? p24Match else { return }
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.liveSuggestionSource[root] = matched
