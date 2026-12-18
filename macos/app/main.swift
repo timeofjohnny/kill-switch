@@ -42,6 +42,9 @@ struct DirectSuggestion: Identifiable, Equatable {
     let rootDomain: String
     let sampleHost: String
     let count: Int
+    let relatedDomain: String?
+    let browserName: String?
+    let lastTime: String?
 }
 
 struct CommandResult {
@@ -83,6 +86,7 @@ final class KillSwitchStore: ObservableObject {
     private var wsDirectSyncWork: DispatchWorkItem?
     private var wsRetryDelay: TimeInterval = 3.0
     private var learnedDirectHosts: Set<String> = []
+    private var liveSuggestionSource: [String: String] = [:]
     private var isDirectSyncRunning: Bool = false
 
     init() {
@@ -288,6 +292,65 @@ final class KillSwitchStore: ObservableObject {
         suggestions.removeAll { $0.rootDomain == root }
     }
 
+    private static func friendlyBrowserName(from procChunk: String) -> String? {
+        let lower = procChunk.lowercased()
+        let map: [(String, String)] = [
+            ("chrome", "Chrome"),
+            ("safari", "Safari"),
+            ("webkit", "Safari"),
+            ("firefox", "Firefox"),
+            ("arc", "Arc"),
+            ("brave", "Brave"),
+            ("edge", "Edge"),
+            ("vivaldi", "Vivaldi"),
+            ("opera", "Opera"),
+            ("yandex", "Yandex"),
+            ("orion", "Orion"),
+            ("zen", "Zen"),
+        ]
+        for (k, label) in map {
+            if lower.contains(k) { return label }
+        }
+        return nil
+    }
+
+    private static func parseLogTimestamp(_ line: String) -> (seconds: Int, hhmm: String)? {
+        // Format: "+0300 2026-12-18 16:43:37 warning ..."
+        guard let m = line.range(of: #"\b(\d{2}):(\d{2}):(\d{2})\b"#, options: .regularExpression) else {
+            return nil
+        }
+        let t = String(line[m])
+        let parts = t.split(separator: ":").compactMap { Int($0) }
+        guard parts.count == 3 else { return nil }
+        return (parts[0] * 3600 + parts[1] * 60 + parts[2], String(format: "%02d:%02d", parts[0], parts[1]))
+    }
+
+    private static func extractDialIP(from line: String) -> String? {
+        guard let r = line.range(of: #"dial (?:tcp|udp)\s+(\d{1,3}(?:\.\d{1,3}){3}):\d+"#, options: .regularExpression) else {
+            return nil
+        }
+        let sub = String(line[r])
+        guard let ipRange = sub.range(of: #"\d{1,3}(?:\.\d{1,3}){3}"#, options: .regularExpression) else {
+            return nil
+        }
+        return String(sub[ipRange])
+    }
+
+    private static func ipv4Prefix24(_ ip: String) -> String? {
+        let parts = ip.split(separator: ".")
+        guard parts.count == 4 else { return nil }
+        return "\(parts[0]).\(parts[1]).\(parts[2])"
+    }
+
+    private struct ParsedTimeoutEvent {
+        let host: String
+        let root: String
+        let ip: String?
+        let browser: String
+        let seconds: Int?
+        let hhmm: String?
+    }
+
     func scanVpnTimeoutSuggestions() {
         let home = FileManager.default.homeDirectoryForCurrentUser
         let logURL = home.appendingPathComponent("Library/Group Containers/group.com.nebula.clashmi/service_core.log")
@@ -303,31 +366,147 @@ final class KillSwitchStore: ObservableObject {
         let text = String(data: data, encoding: .utf8) ?? ""
 
         let existing = Set(directDomains.map { $0.domain })
+        let activeRoots = Set(directDomains.filter { $0.enabled }.map { $0.domain })
+        let attributionRoots = activeRoots.isEmpty ? existing : activeRoots
         let dismissed = dismissedSuggestions
+        let lines = text.components(separatedBy: .newlines)
+
+        // Build local IP /24 -> direct root map from learned_direct_subdomains.txt + log DIRECT events
+        var exactIPToRoot: [String: String] = [:]
+        var prefix24ToRoots: [String: Set<String>] = [:]
+        var directEvents: [(seconds: Int, root: String, browser: String?)] = []
+
+        if let learnedTxt = try? String(contentsOf: learnedDirectFileURL, encoding: .utf8) {
+            for rawLine in learnedTxt.components(separatedBy: .newlines) {
+                let parts = rawLine.trimmingCharacters(in: .whitespaces).split(separator: " ").map(String.init)
+                guard parts.count >= 2 else { continue }
+                let host = parts[0].lowercased()
+                let ip = parts[1]
+                if let owner = attributionRoots.first(where: { host == $0 || host.hasSuffix("." + $0) }) {
+                    exactIPToRoot[ip] = owner
+                    if let p24 = Self.ipv4Prefix24(ip) { prefix24ToRoots[p24, default: []].insert(owner) }
+                }
+            }
+        }
+
+        var timeoutEvents: [ParsedTimeoutEvent] = []
+        for line in lines {
+            let ts = Self.parseLogTimestamp(line)
+            if line.contains("dial DIRECT") || line.contains("using DIRECT") {
+                if let arrow = line.range(of: "-->") {
+                    let tok = line[arrow.upperBound...].trimmingCharacters(in: .whitespaces).split(separator: " ").first.map(String.init) ?? ""
+                    let h = tok.split(separator: ":").first.map(String.init)?.lowercased() ?? ""
+                    if let owner = attributionRoots.first(where: { h == $0 || h.hasSuffix("." + $0) }) {
+                        if let ip = Self.extractDialIP(from: line) {
+                            exactIPToRoot[ip] = owner
+                            if let p24 = Self.ipv4Prefix24(ip) { prefix24ToRoots[p24, default: []].insert(owner) }
+                        }
+                        if let sec = ts?.seconds {
+                            let b = Self.friendlyBrowserName(from: String(line[..<arrow.lowerBound]))
+                            directEvents.append((sec, owner, b))
+                        }
+                    }
+                }
+                continue
+            }
+
+            guard let (parsedHost, browser) = Self.extractTimedOutBrowserHostAndApp(from: line) else { continue }
+            let root = Self.rootDomainIfSubdomain(parsedHost) ?? parsedHost
+            if Self.neverSuggestRoots.contains(root) { continue }
+            if existing.contains(root) || existing.contains(parsedHost) { continue }
+            if dismissed.contains(root) { continue }
+            timeoutEvents.append(ParsedTimeoutEvent(
+                host: parsedHost,
+                root: root,
+                ip: Self.extractDialIP(from: line),
+                browser: browser,
+                seconds: ts?.seconds,
+                hhmm: ts?.hhmm
+            ))
+        }
 
         var counts: [String: Int] = [:]
         var samples: [String: String] = [:]
+        var related: [String: String] = [:]
+        var browsers: [String: String] = [:]
+        var lastTimes: [String: String] = [:]
 
-        for line in text.components(separatedBy: .newlines) {
-            guard let parsed = Self.extractTimedOutBrowserHost(from: line) else { continue }
-            let root = Self.rootDomainIfSubdomain(parsed) ?? parsed
-            if Self.neverSuggestRoots.contains(root) { continue }
-            if existing.contains(root) || existing.contains(parsed) { continue }
-            if dismissed.contains(root) { continue }
-            counts[root, default: 0] += 1
-            if samples[root] == nil || parsed != root {
-                samples[root] = parsed
+        for ev in timeoutEvents {
+            counts[ev.root, default: 0] += 1
+            if samples[ev.root] == nil || ev.host != ev.root {
+                samples[ev.root] = ev.host
+            }
+            browsers[ev.root] = ev.browser
+            if let hhmm = ev.hhmm { lastTimes[ev.root] = hhmm }
+
+            // Signal 1: Exact IP or /24 subnet match with a known Direct Domain (highest confidence)
+            if let ip = ev.ip {
+                if let match = exactIPToRoot[ip] {
+                    related[ev.root] = match
+                } else if related[ev.root] == nil, let p24 = Self.ipv4Prefix24(ip), let candidates = prefix24ToRoots[p24], !candidates.isEmpty {
+                    if candidates.count == 1 {
+                        related[ev.root] = candidates.first
+                    } else if let sec = ev.seconds {
+                        // Multiple Direct Domains share this /24 (e.g. example.com + example-online.com): pick closest in time
+                        let best = directEvents
+                            .filter { candidates.contains($0.root) && ($0.browser == nil || $0.browser == ev.browser) }
+                            .min(by: { abs($0.seconds - sec) < abs($1.seconds - sec) })
+                        related[ev.root] = best?.root ?? candidates.sorted().first
+                    } else {
+                        related[ev.root] = candidates.sorted().first
+                    }
+                }
+            }
+            // Signal 2: Live Mihomo /connections snapshot captured when timeout occurred
+            if related[ev.root] == nil, let live = liveSuggestionSource[ev.root], attributionRoots.contains(live) {
+                related[ev.root] = live
+            }
+            // Signal 3: Same-browser timestamp proximity (±12s) with a DIRECT domain request
+            if related[ev.root] == nil, let sec = ev.seconds {
+                var bestDist = 13
+                var bestRoot: String? = nil
+                for de in directEvents {
+                    if let db = de.browser, db != ev.browser { continue }
+                    let dist = abs(de.seconds - sec)
+                    if dist < bestDist {
+                        bestDist = dist
+                        bestRoot = de.root
+                    }
+                }
+                if let br = bestRoot {
+                    related[ev.root] = br
+                }
+            }
+            // Signal 4: Shared brand token (e.g. "cdn-example.com" contains "example" from "example.com")
+            if related[ev.root] == nil {
+                let sugTokens = Set(ev.root.components(separatedBy: CharacterSet(charactersIn: ".-")))
+                for owner in attributionRoots.sorted() {
+                    let brand = owner.split(separator: ".").first.map(String.init) ?? ""
+                    if brand.count >= 4 && sugTokens.contains(brand) {
+                        related[ev.root] = owner
+                        break
+                    }
+                }
             }
         }
 
         suggestions = counts
-            .map { DirectSuggestion(rootDomain: $0.key, sampleHost: samples[$0.key] ?? $0.key, count: $0.value) }
+            .map {
+                DirectSuggestion(
+                    rootDomain: $0.key,
+                    sampleHost: samples[$0.key] ?? $0.key,
+                    count: $0.value,
+                    relatedDomain: related[$0.key],
+                    browserName: browsers[$0.key],
+                    lastTime: lastTimes[$0.key]
+                )
+            }
             .sorted { ($0.count, $0.rootDomain) > ($1.count, $1.rootDomain) }
             .prefix(8)
             .map { $0 }
     }
 
-    private static func extractTimedOutBrowserHost(from line: String) -> String? {
+    private static func extractTimedOutBrowserHostAndApp(from line: String) -> (host: String, browser: String)? {
         guard line.contains("(match Match/)"),
               !line.contains("dial DIRECT"),
               !line.contains("dns resolve failed") else {
@@ -339,7 +518,6 @@ final class KillSwitchStore: ObservableObject {
             || line.contains("EOF")
         guard isTimeout else { return nil }
 
-        // Require a browser process name (filters out Tailscale, background updaters, bots)
         guard let openParen = line.range(of: "172.19.0.1:") ?? line.range(of: "198.18.0.1:") else {
             return nil
         }
@@ -348,19 +526,19 @@ final class KillSwitchStore: ObservableObject {
               let arrow = afterIP.range(of: "-->") else {
             return nil
         }
-        let procChunk = afterIP[pStart..<arrow.lowerBound].lowercased()
-        guard Self.browserKeywords.contains(where: { procChunk.contains($0) }) else {
+        let procChunk = String(afterIP[pStart..<arrow.lowerBound])
+        guard let browser = Self.friendlyBrowserName(from: procChunk) else {
             return nil
         }
 
         let afterArrow = afterIP[arrow.upperBound...].trimmingCharacters(in: .whitespaces)
         guard let token = afterArrow.split(separator: " ").first else { return nil }
         let rawHost = token.split(separator: ":").first.map(String.init) ?? ""
-        return Self.normalizeDomain(rawHost)
+        guard let norm = Self.normalizeDomain(rawHost) else { return nil }
+        return (norm, browser)
     }
 
     private func handleMihomoLogPayload(_ raw: String) {
-        // Parse JSON payload if present, or scan raw line
         var line = raw
         if let data = raw.data(using: .utf8),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -368,21 +546,16 @@ final class KillSwitchStore: ObservableObject {
             line = p
         }
 
-        // Also capture live browser VPN timeouts as opt-in Direct Domain suggestions
-        if let timedOutHost = Self.extractTimedOutBrowserHost(from: line) {
+        // Capture live browser VPN timeouts and refresh suggestions with source attribution
+        if let (timedOutHost, browser) = Self.extractTimedOutBrowserHostAndApp(from: line) {
             let root = Self.rootDomainIfSubdomain(timedOutHost) ?? timedOutHost
             let existing = Set(directDomains.map { $0.domain })
             if !Self.neverSuggestRoots.contains(root)
                 && !existing.contains(root)
                 && !existing.contains(timedOutHost)
                 && !dismissedSuggestions.contains(root) {
-                if let idx = suggestions.firstIndex(where: { $0.rootDomain == root }) {
-                    let prev = suggestions[idx]
-                    suggestions[idx] = DirectSuggestion(rootDomain: root, sampleHost: timedOutHost, count: prev.count + 1)
-                } else {
-                    suggestions.insert(DirectSuggestion(rootDomain: root, sampleHost: timedOutHost, count: 1), at: 0)
-                    if suggestions.count > 8 { suggestions = Array(suggestions.prefix(8)) }
-                }
+                captureLiveSuggestionSource(forRoot: root, browser: browser, dialIP: Self.extractDialIP(from: line))
+                scanVpnTimeoutSuggestions()
             }
         }
 
@@ -417,6 +590,52 @@ final class KillSwitchStore: ObservableObject {
         learnedDirectHosts.insert(entryKey)
         persistLearnedDirectHost(entryKey)
         scheduleDebouncedDirectSync()
+    }
+
+    private func captureLiveSuggestionSource(forRoot root: String, browser: String, dialIP: String?) {
+        guard liveSuggestionSource[root] == nil, let ctrl = discoverMihomoController() else { return }
+        let activeRoots = directDomains.filter { $0.enabled }.map { $0.domain }
+        guard !activeRoots.isEmpty else { return }
+        guard let url = URL(string: "http://\(ctrl.hostPort)/connections") else { return }
+        var req = URLRequest(url: url, timeoutInterval: 1.0)
+        if !ctrl.secret.isEmpty {
+            req.setValue("Bearer \(ctrl.secret)", forHTTPHeaderField: "Authorization")
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.connectionProxyDictionary = [:]
+        URLSession(configuration: cfg).dataTask(with: req) { [weak self] data, _, _ in
+            guard let data = data,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let conns = obj["connections"] as? [[String: Any]] else { return }
+            let dialP24 = dialIP.flatMap { Self.ipv4Prefix24($0) }
+            var ipMatch: String? = nil
+            var p24Match: String? = nil
+            var sameBrowserMatch: String? = nil
+            for c in conns {
+                guard let chains = c["chains"] as? [String], chains.contains("DIRECT"),
+                      let meta = c["metadata"] as? [String: Any] else { continue }
+                let host = (meta["host"] as? String)?.lowercased() ?? ""
+                guard let owner = activeRoots.first(where: { host == $0 || host.hasSuffix("." + $0) }) else { continue }
+                let dstIP = (meta["destinationIP"] as? String) ?? ""
+                if let dip = dialIP, !dstIP.isEmpty, dstIP == dip {
+                    ipMatch = owner
+                    break
+                }
+                if let dp24 = dialP24, let cp24 = Self.ipv4Prefix24(dstIP), cp24 == dp24 {
+                    p24Match = owner
+                }
+                let proc = (meta["process"] as? String) ?? ""
+                if sameBrowserMatch == nil, Self.friendlyBrowserName(from: proc) == browser {
+                    sameBrowserMatch = owner
+                }
+            }
+            guard let matched = ipMatch ?? p24Match ?? sameBrowserMatch else { return }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.liveSuggestionSource[root] = matched
+                self.scanVpnTimeoutSuggestions()
+            }
+        }.resume()
     }
 
     private func persistLearnedDirectHost(_ host: String) {
@@ -1595,12 +1814,26 @@ struct DirectDomainsSheet: View {
                         LazyVStack(spacing: 4) {
                             ForEach(store.suggestions) { item in
                                 HStack(spacing: 8) {
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(item.rootDomain)
-                                            .font(.system(.caption, design: .monospaced))
-                                            .fontWeight(.medium)
-                                            .lineLimit(1)
-                                        Text("\(item.sampleHost) • \(item.count)×")
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 5) {
+                                            Text(item.rootDomain)
+                                                .font(.system(.caption, design: .monospaced))
+                                                .fontWeight(.semibold)
+                                                .lineLimit(1)
+                                                .layoutPriority(1)
+                                            if let rel = item.relatedDomain {
+                                                Text("≈ \(rel)")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.orange)
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1)
+                                                    .background(Color.orange.opacity(0.14), in: Capsule())
+                                                    .lineLimit(1)
+                                                    .truncationMode(.tail)
+                                                    .help(L("Likely loaded while visiting \(rel)", "Вероятно, подгружается со страницы \(rel)"))
+                                            }
+                                        }
+                                        Text(suggestionSubtitle(item))
                                             .font(.caption2)
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)
@@ -1635,7 +1868,22 @@ struct DirectDomainsSheet: View {
             }
         }
         .padding(16)
-        .frame(width: 380, height: store.suggestions.isEmpty ? 360 : 480)
+        .frame(width: 410, height: store.suggestions.isEmpty ? 360 : 480)
+    }
+
+    private func suggestionSubtitle(_ item: DirectSuggestion) -> String {
+        var parts: [String] = []
+        if item.sampleHost != item.rootDomain {
+            parts.append(item.sampleHost)
+        }
+        if let b = item.browserName {
+            parts.append(b)
+        }
+        if let t = item.lastTime {
+            parts.append(t)
+        }
+        parts.append("\(item.count)×")
+        return parts.joined(separator: " • ")
     }
 
     private func submitDefault() {
