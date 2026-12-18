@@ -65,6 +65,8 @@ struct CommandResult {
 
 final class KillSwitchStore: ObservableObject {
     static let privilegedHelperPath = "/usr/local/libexec/vpn-ks"
+    static let privilegedDnsPath = "/usr/local/libexec/vpn-ks-dns"
+    static let dnsDaemonPlistPath = "/Library/LaunchDaemons/com.killswitch.vpn.dns.plist"
     static let menubarPrefKey = "showMenubarIcon"
 
     @Published var stateKind: KSStateKind = .loading
@@ -126,8 +128,18 @@ final class KillSwitchStore: ObservableObject {
         return "/Applications/VPN Kill Switch.app/Contents/Resources/vpn-ks"
     }
 
+    var bundledDnsPath: String {
+        if let res = Bundle.main.resourcePath {
+            let p = "\(res)/vpn-ks-dns"
+            if FileManager.default.fileExists(atPath: p) {
+                return p
+            }
+        }
+        return "/Applications/VPN Kill Switch.app/Contents/Resources/vpn-ks-dns"
+    }
+
     var terminalSetupCommand: String {
-        "sudo '\(bundledInstallerPath)' '\(NSUserName())' '\(bundledCliPath)'"
+        "sudo '\(bundledInstallerPath)' '\(NSUserName())' '\(bundledCliPath)' '\(bundledDnsPath)'"
     }
 
     func startObserving() {
@@ -150,7 +162,13 @@ final class KillSwitchStore: ObservableObject {
             helperNeedsUpdate = false
             return
         }
-        helperNeedsUpdate = !FileManager.default.contentsEqual(atPath: bundled, andPath: helper)
+        let cliOutdated = !FileManager.default.contentsEqual(atPath: bundled, andPath: helper)
+        let dnsOutdated = FileManager.default.fileExists(atPath: bundledDnsPath) && (
+            !FileManager.default.isExecutableFile(atPath: Self.privilegedDnsPath)
+            || !FileManager.default.fileExists(atPath: Self.dnsDaemonPlistPath)
+            || !FileManager.default.contentsEqual(atPath: bundledDnsPath, andPath: Self.privilegedDnsPath)
+        )
+        helperNeedsUpdate = cliOutdated || dnsOutdated
     }
 
     private var learnedDirectFileURL: URL {
@@ -1272,12 +1290,13 @@ final class KillSwitchStore: ObservableObject {
         let user = NSUserName()
         let installer = bundledInstallerPath
         let cli = bundledCliPath
+        let dns = bundledDnsPath
 
         DispatchQueue.global(qos: .userInitiated).async {
             func shQuote(_ s: String) -> String {
                 "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
             }
-            let shellCmd = "\(shQuote(installer)) \(shQuote(user)) \(shQuote(cli))"
+            let shellCmd = "\(shQuote(installer)) \(shQuote(user)) \(shQuote(cli)) \(shQuote(dns))"
             let escapedForAS = shellCmd
                 .replacingOccurrences(of: "\\", with: "\\\\")
                 .replacingOccurrences(of: "\"", with: "\\\"")

@@ -5,6 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MACOS_DIR_SRC="$(cd "${SCRIPT_DIR}/.." && pwd)"
 APP_SRC="${MACOS_DIR_SRC}/app/main.swift"
 ICON_SRC="${MACOS_DIR_SRC}/app/IconRenderer.swift"
+DNS_SRC="${MACOS_DIR_SRC}/dns/main.swift"
 CLI_SRC="${MACOS_DIR_SRC}/cli/vpn-ks"
 INSTALLER_SRC="${SCRIPT_DIR}/install_privileged.sh"
 UNINSTALLER_SRC="${SCRIPT_DIR}/uninstall_privileged.sh"
@@ -28,6 +29,11 @@ swiftc -O -swift-version 5 \
   -framework AppKit -framework SwiftUI \
   "${ICON_SRC}" "${APP_SRC}" \
   -o "${TMP_BUILD}/VPNKillSwitch"
+
+echo "[..] Compiling vpn-ks-dns (local DNS-to-pf bridge)..."
+swiftc -O -swift-version 5 \
+  "${DNS_SRC}" \
+  -o "${TMP_BUILD}/vpn-ks-dns"
 
 echo "[..] Generating Liquid Glass Retina AppIcon.icns..."
 cat > "${TMP_BUILD}/main.swift" <<'SWIFT'
@@ -72,11 +78,12 @@ cp "${TMP_BUILD}/VPNKillSwitch" "${MACOS_DIR}/VPNKillSwitch"
 chmod 755 "${MACOS_DIR}/VPNKillSwitch"
 cp "${TMP_BUILD}/AppIcon.icns" "${RES_DIR}/AppIcon.icns"
 
-# Embed self-contained CLI & privileged scripts inside the app bundle
+# Embed self-contained CLI, DNS-to-pf bridge, and privileged scripts inside the app bundle
 cp "${CLI_SRC}" "${RES_DIR}/vpn-ks"
+cp "${TMP_BUILD}/vpn-ks-dns" "${RES_DIR}/vpn-ks-dns"
 cp "${INSTALLER_SRC}" "${RES_DIR}/install_privileged.sh"
 cp "${UNINSTALLER_SRC}" "${RES_DIR}/uninstall_privileged.sh"
-chmod 755 "${RES_DIR}/vpn-ks" "${RES_DIR}/install_privileged.sh" "${RES_DIR}/uninstall_privileged.sh"
+chmod 755 "${RES_DIR}/vpn-ks" "${RES_DIR}/vpn-ks-dns" "${RES_DIR}/install_privileged.sh" "${RES_DIR}/uninstall_privileged.sh"
 
 cat > "${CONTENTS}/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
