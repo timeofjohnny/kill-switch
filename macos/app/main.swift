@@ -305,6 +305,8 @@ final class KillSwitchStore: ObservableObject {
         "microsoft.com", "live.com", "office.com", "azureedge.net",
         "github.com", "githubusercontent.com", "tailscale.com",
         "facebook.com", "fbcdn.net", "sentry.io", "datadoghq.com",
+        "tns-counter.ru", "yadro.ru", "adfox.ru", "adriver.ru",
+        "amplitude.com", "mixpanel.com", "hotjar.com",
     ]
 
     private static let dismissedPrefKey = "dismissedDirectSuggestions"
@@ -572,13 +574,12 @@ final class KillSwitchStore: ObservableObject {
             let scannedEpoch = lastEpochs[root] ?? now
             if let prev = merged[root] {
                 let bestSample = (scannedSample != root) ? scannedSample : prev.sampleHost
-                let bestRelated = related[root] ?? prev.relatedDomain
                 let useNewTime = scannedEpoch >= prev.lastSeen
                 merged[root] = DirectSuggestion(
                     rootDomain: root,
                     sampleHost: bestSample,
                     count: max(prev.count, cnt),
-                    relatedDomain: bestRelated,
+                    relatedDomain: related[root],
                     browserName: useNewTime ? (browsers[root] ?? prev.browserName) : (prev.browserName ?? browsers[root]),
                     lastTime: useNewTime ? (lastTimes[root] ?? prev.lastTime) : (prev.lastTime ?? lastTimes[root]),
                     lastSeen: max(prev.lastSeen, scannedEpoch)
@@ -704,15 +705,24 @@ final class KillSwitchStore: ObservableObject {
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let conns = obj["connections"] as? [[String: Any]] else { return }
             let dialP24 = dialIP.flatMap { Self.ipv4Prefix24($0) }
+            let isoFrac = ISO8601DateFormatter()
+            isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            let isoBasic = ISO8601DateFormatter()
+            isoBasic.formatOptions = [.withInternetDateTime]
+            let nowDate = Date()
+
             var ipMatch: String? = nil
             var p24Match: String? = nil
-            var sameBrowserMatch: String? = nil
+            var recentBrowserMatch: (owner: String, start: Date)? = nil
+
             for c in conns {
                 guard let chains = c["chains"] as? [String], chains.contains("DIRECT"),
                       let meta = c["metadata"] as? [String: Any] else { continue }
                 let host = (meta["host"] as? String)?.lowercased() ?? ""
                 guard let owner = activeRoots.first(where: { host == $0 || host.hasSuffix("." + $0) }) else { continue }
-                let dstIP = (meta["destinationIP"] as? String) ?? ""
+                // In fake-ip mode Mihomo stores the real resolved IP in remoteDestination (destinationIP may be empty)
+                let remoteDst = (meta["remoteDestination"] as? String) ?? ""
+                let dstIP = !remoteDst.isEmpty ? remoteDst : ((meta["destinationIP"] as? String) ?? "")
                 if let dip = dialIP, !dstIP.isEmpty, dstIP == dip {
                     ipMatch = owner
                     break
@@ -720,12 +730,19 @@ final class KillSwitchStore: ObservableObject {
                 if let dp24 = dialP24, let cp24 = Self.ipv4Prefix24(dstIP), cp24 == dp24 {
                     p24Match = owner
                 }
+                // Only attribute by browser if the DIRECT connection was opened within the last 10s
+                // (never blame long-lived idle background tabs!)
                 let proc = (meta["process"] as? String) ?? ""
-                if sameBrowserMatch == nil, Self.friendlyBrowserName(from: proc) == browser {
-                    sameBrowserMatch = owner
+                if Self.friendlyBrowserName(from: proc) == browser,
+                   let startStr = c["start"] as? String,
+                   let startDate = isoFrac.date(from: startStr) ?? isoBasic.date(from: startStr),
+                   abs(nowDate.timeIntervalSince(startDate)) <= 10.0 {
+                    if recentBrowserMatch == nil || startDate > recentBrowserMatch!.start {
+                        recentBrowserMatch = (owner, startDate)
+                    }
                 }
             }
-            guard let matched = ipMatch ?? p24Match ?? sameBrowserMatch else { return }
+            guard let matched = ipMatch ?? p24Match ?? recentBrowserMatch?.owner else { return }
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.liveSuggestionSource[root] = matched
