@@ -36,7 +36,8 @@ open "/Applications/VPN Kill Switch.app"
 2. Click **One-Click Setup (Admin Password)** inside the window and authenticate once with macOS password / Touch ID.
    - This installs a root-owned helper at `/usr/local/libexec/vpn-ks` (`root:wheel`, `0755`), symlinks `/usr/local/bin/vpn-ks`, and writes a `visudo`-validated rule at `/etc/sudoers.d/kill-switch` allowing passwordless `on`, `off`, `status`, `status --json`, `sync`, `boot-enable`, and `boot-disable` **only** on that root-owned file.
 3. Toggle the Kill Switch on/off, enable **Enable on Mac Startup**, manage **Direct Domains (Bypass VPN)**, or sync server IPs in **1 click without a password**.
-   - **Direct Domains** lets you add/remove bypass domains right inside the app (auto-normalizing URLs, saving to `~/Library/Application Support/vpn-ks/direct-domains.txt` or `~/vpn-hub/rules/direct-domains.txt` if present, rebuilding providers if applicable, and immediately syncing `<vpn_direct>` in `pf`).
+   - **Direct Domains** lets you add, toggle (comment/uncomment `# [off]`), or remove bypass domains right inside the app with smart subdomain detection (auto-suggests root domain + all subdomains), zero third-party APIs, and **real-time Mihomo WebSocket auto-learning** (automatically learns any `DIRECT` subdomains from Clash Mi / Clash Verge Rev logs strictly matching your enabled domains and updates `<vpn_direct>` in `pf` on the fly).
+   - **Zero-Terminal Helper Updates:** when a newer `vpn-ks` CLI is bundled in the app, the UI automatically offers a 1-click **Update Helper** button.
    - **Enable on Mac Startup** installs a lightweight, zero-network `LaunchDaemon` (`/Library/LaunchDaemons/com.killswitch.vpn.boot.plist`, associated with `VPN Kill Switch.app` in macOS Login Items) that arms `pf` offline at early boot from cached `/etc/pf.anchors/` tables, self-heals `/etc/pf.conf` after macOS updates, and guards against boot races with Apple's `com.apple.pfctl`.
    - Works as a regular Dock/Spotlight window (ideal for notched MacBooks with limited menu bar space), with an optional **Menu Bar Icon** toggle right inside the window.
    - Dynamic Liquid Glass Dock icon reflects live status (emerald-cyan lock = LOCKED, gold-cyan `!` = Setup/Partial, dark slate slash = OFF) with **0.0% idle CPU** (pure kernel `kqueue` watcher, no background polling timer).
@@ -47,7 +48,8 @@ open "/Applications/VPN Kill Switch.app"
 After setup, `vpn-ks` is available globally via `/usr/local/bin/vpn-ks`:
 
 ```bash
-vpn-ks sync             # discover VPN server IPs (no sudo needed)
+vpn-ks sync             # discover VPN server IPs & DIRECT domains (no sudo needed)
+sudo vpn-ks direct-sync # fast sync of DIRECT domains & learned subdomains only
 sudo vpn-ks on          # sync tables + enable kernel pf Kill Switch
 sudo vpn-ks off         # disable Kill Switch & restore normal access
 sudo vpn-ks boot-enable # install LaunchDaemon to auto-enable Kill Switch at Mac startup

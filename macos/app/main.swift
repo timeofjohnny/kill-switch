@@ -50,6 +50,7 @@ final class KillSwitchStore: ObservableObject {
     @Published var stateKind: KSStateKind = .loading
     @Published var status: KSStatus?
     @Published var bootEnabled: Bool = false
+    @Published var helperNeedsUpdate: Bool = false
     @Published var directDomains: [DirectDomainEntry] = []
     @Published var directNotice: String?
     @Published var isBusy: Bool = false
@@ -68,6 +69,13 @@ final class KillSwitchStore: ObservableObject {
     private var anchorWatchSource: DispatchSourceFileSystemObject?
     private var anchorWatchFD: Int32 = -1
     private var debounceWork: DispatchWorkItem?
+    private var wsSession: URLSession?
+    private var wsTask: URLSessionWebSocketTask?
+    private var wsReconnectWork: DispatchWorkItem?
+    private var wsDirectSyncWork: DispatchWorkItem?
+    private var wsRetryDelay: TimeInterval = 3.0
+    private var learnedDirectHosts: Set<String> = []
+    private var isDirectSyncRunning: Bool = false
 
     init() {
         if UserDefaults.standard.object(forKey: Self.menubarPrefKey) == nil {
@@ -109,6 +117,190 @@ final class KillSwitchStore: ObservableObject {
         debounceWork?.cancel()
         anchorWatchSource?.cancel()
         anchorWatchSource = nil
+        stopMihomoWatcher()
+    }
+
+    func checkHelperUpToDate() {
+        let helper = Self.privilegedHelperPath
+        let bundled = bundledCliPath
+        guard FileManager.default.isExecutableFile(atPath: helper),
+              FileManager.default.fileExists(atPath: bundled) else {
+            helperNeedsUpdate = false
+            return
+        }
+        helperNeedsUpdate = !FileManager.default.contentsEqual(atPath: bundled, andPath: helper)
+    }
+
+    private var learnedDirectFileURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/vpn-ks/learned_direct_subdomains.txt")
+    }
+
+    private func loadLearnedDirectHosts() {
+        guard let txt = try? String(contentsOf: learnedDirectFileURL, encoding: .utf8) else {
+            learnedDirectHosts = []
+            return
+        }
+        learnedDirectHosts = Set(
+            txt.components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+    }
+
+    private func discoverMihomoController() -> (hostPort: String, secret: String)? {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let clashMiCfg = home.appendingPathComponent("Library/Group Containers/group.com.nebula.clashmi/service_core_setting.json")
+        if let data = try? Data(contentsOf: clashMiCfg),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let ctrl = obj["external-controller"] as? String, !ctrl.isEmpty {
+            let sec = (obj["secret"] as? String) ?? ""
+            return (ctrl, sec)
+        }
+        return nil
+    }
+
+    private func syncMihomoWatcherLifecycle() {
+        let shouldWatch = (stateKind == .on) && (activeDirectDomainsCount > 0) && !helperNeedsUpdate
+        if shouldWatch {
+            if wsTask == nil {
+                startMihomoWatcher()
+            }
+        } else {
+            stopMihomoWatcher()
+        }
+    }
+
+    private func startMihomoWatcher() {
+        stopMihomoWatcher()
+        loadLearnedDirectHosts()
+        guard let ctrl = discoverMihomoController() else {
+            scheduleWatcherReconnect()
+            return
+        }
+        var comps = URLComponents()
+        comps.scheme = "ws"
+        let parts = ctrl.hostPort.split(separator: ":")
+        comps.host = parts.first.map(String.init) ?? "127.0.0.1"
+        comps.port = parts.count > 1 ? Int(parts[1]) : 9090
+        comps.path = "/logs"
+        var q: [URLQueryItem] = [URLQueryItem(name: "level", value: "warning")]
+        if !ctrl.secret.isEmpty {
+            q.append(URLQueryItem(name: "token", value: ctrl.secret))
+        }
+        comps.queryItems = q
+        guard let url = comps.url else { return }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.connectionProxyDictionary = [:]
+        let session = URLSession(configuration: cfg)
+        let task = session.webSocketTask(with: url)
+        self.wsSession = session
+        self.wsTask = task
+        task.resume()
+        wsRetryDelay = 3.0
+        receiveNextWSMessage(task)
+    }
+
+    private func stopMihomoWatcher() {
+        wsReconnectWork?.cancel()
+        wsReconnectWork = nil
+        wsDirectSyncWork?.cancel()
+        wsDirectSyncWork = nil
+        wsTask?.cancel(with: .normalClosure, reason: nil)
+        wsTask = nil
+        wsSession?.invalidateAndCancel()
+        wsSession = nil
+    }
+
+    private func scheduleWatcherReconnect() {
+        guard (stateKind == .on) && (activeDirectDomainsCount > 0) && !helperNeedsUpdate else { return }
+        wsReconnectWork?.cancel()
+        let delay = wsRetryDelay
+        wsRetryDelay = min(wsRetryDelay * 2.0, 30.0)
+        let item = DispatchWorkItem { [weak self] in
+            self?.startMihomoWatcher()
+        }
+        wsReconnectWork = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func receiveNextWSMessage(_ task: URLSessionWebSocketTask) {
+        task.receive { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self = self, self.wsTask === task else { return }
+                switch result {
+                case .success(let msg):
+                    let text: String
+                    switch msg {
+                    case .string(let s): text = s
+                    case .data(let d): text = String(data: d, encoding: .utf8) ?? ""
+                    @unknown default: text = ""
+                    }
+                    self.handleMihomoLogPayload(text)
+                    self.receiveNextWSMessage(task)
+                case .failure:
+                    self.wsTask = nil
+                    self.wsSession?.invalidateAndCancel()
+                    self.wsSession = nil
+                    self.scheduleWatcherReconnect()
+                }
+            }
+        }
+    }
+
+    private func handleMihomoLogPayload(_ raw: String) {
+        guard raw.contains("dial DIRECT") || raw.contains("using DIRECT") else { return }
+        // Parse JSON payload if present, or scan raw line
+        var line = raw
+        if let data = raw.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let p = obj["payload"] as? String {
+            line = p
+        }
+        guard let arrow = line.range(of: "-->") else { return }
+        let afterArrow = line[arrow.upperBound...].trimmingCharacters(in: .whitespaces)
+        guard let token = afterArrow.split(separator: " ").first else { return }
+        let hostPart = token.split(separator: ":").first.map(String.init)?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")) ?? ""
+        guard !hostPart.isEmpty, hostPart.contains(".") else { return }
+
+        // Strictly accept ONLY subdomains matching an enabled Direct Domain
+        let activeRoots = directDomains.filter { $0.enabled }.map { $0.domain }
+        let matched = activeRoots.contains { root in
+            hostPart == root || hostPart.hasSuffix("." + root)
+        }
+        guard matched else { return }
+        if learnedDirectHosts.contains(hostPart) { return }
+
+        learnedDirectHosts.insert(hostPart)
+        persistLearnedDirectHost(hostPart)
+        scheduleDebouncedDirectSync()
+    }
+
+    private func persistLearnedDirectHost(_ host: String) {
+        let url = learnedDirectFileURL
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let out = learnedDirectHosts.sorted().joined(separator: "\n") + "\n"
+            try out.write(to: url, atomically: true, encoding: .utf8)
+        } catch {
+            // Non-fatal; next full sync will also harvest from Clash Mi log
+        }
+    }
+
+    private func scheduleDebouncedDirectSync() {
+        wsDirectSyncWork?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self, !self.isBusy, !self.isDirectSyncRunning else { return }
+            self.isDirectSyncRunning = true
+            self.runHelper(["direct-sync"]) { [weak self] _ in
+                guard let self = self else { return }
+                self.isDirectSyncRunning = false
+                self.refresh(silent: true)
+            }
+        }
+        wsDirectSyncWork = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: item)
     }
 
     /// Zero-CPU kernel kqueue watcher on /etc/pf.anchors so CLI changes (sudo vpn-ks on/off)
@@ -422,7 +614,8 @@ final class KillSwitchStore: ObservableObject {
             }
 
             DispatchQueue.main.async {
-                self.runHelper(["sync"]) { [weak self] res in
+                let syncCmd = self.helperNeedsUpdate ? "sync" : "direct-sync"
+                self.runHelper([syncCmd]) { [weak self] res in
                     guard let self = self else { return }
                     self.isBusy = false
                     self.busyLabel = ""
@@ -452,6 +645,7 @@ final class KillSwitchStore: ObservableObject {
 
     func refresh(silent: Bool = false) {
         loadDirectDomains()
+        checkHelperUpToDate()
         if !silent {
             errorMessage = nil
         }
@@ -461,6 +655,7 @@ final class KillSwitchStore: ObservableObject {
                 self.stateKind = .needsSetup
                 self.status = nil
                 self.lastUpdated = Self.timeFormatter.string(from: Date())
+                self.syncMihomoWatcherLifecycle()
                 self.onStateChange?()
                 return
             }
@@ -483,6 +678,7 @@ final class KillSwitchStore: ObservableObject {
                 self.stateKind = .needsSetup
             }
             self.lastUpdated = Self.timeFormatter.string(from: Date())
+            self.syncMihomoWatcherLifecycle()
             self.onStateChange?()
         }
     }
@@ -689,6 +885,9 @@ struct ContentView: View {
             if store.stateKind == .needsSetup {
                 setupCard
             } else {
+                if store.helperNeedsUpdate {
+                    helperUpdateBanner
+                }
                 primaryActionButton
                 detailsCard
                 secondaryActionsRow
@@ -777,6 +976,34 @@ struct ContentView: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.top, 2)
+    }
+
+    private var helperUpdateBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.up.circle.fill")
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L("Helper update available", "Доступно обновление хелпера"))
+                    .font(.caption)
+                    .fontWeight(.semibold)
+                Text(L("1-click update, no terminal needed", "Обновление в 1 клик без терминала"))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button(L("Update", "Обновить")) {
+                store.runPrivilegedSetup(thenRun: ["sync"])
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(store.isBusy)
+        }
+        .padding(10)
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(Color.orange.opacity(0.35), lineWidth: 1)
+        )
     }
 
     private var primaryActionButton: some View {

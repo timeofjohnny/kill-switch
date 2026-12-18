@@ -45,7 +45,7 @@ trap 'rm -f "${TMP_SUDOERS}"' EXIT
 
 cat > "${TMP_SUDOERS}" <<EOF
 # VPN Kill Switch — strictly scoped passwordless access to root-owned helper only
-${TARGET_USER} ALL=(root) NOPASSWD: ${DST_HELPER} on, ${DST_HELPER} off, ${DST_HELPER} status, ${DST_HELPER} status --json, ${DST_HELPER} sync, ${DST_HELPER} boot-enable, ${DST_HELPER} boot-disable
+${TARGET_USER} ALL=(root) NOPASSWD: ${DST_HELPER} on, ${DST_HELPER} off, ${DST_HELPER} status, ${DST_HELPER} status --json, ${DST_HELPER} sync, ${DST_HELPER} direct-sync, ${DST_HELPER} boot-enable, ${DST_HELPER} boot-disable
 EOF
 chmod 440 "${TMP_SUDOERS}"
 

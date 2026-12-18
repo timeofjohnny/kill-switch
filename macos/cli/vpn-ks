@@ -4,6 +4,7 @@ vpn-ks — kernel-level macOS pf Kill Switch for Clash Mi, Clash Verge Rev, and 
 
 Commands:
   vpn-ks sync             — discover & resolve VPN server IPs and DIRECT domains into local cache (no sudo)
+  sudo vpn-ks direct-sync — fast sync of DIRECT domains + learned subdomains into live pf <vpn_direct> only
   sudo vpn-ks on          — sync IP tables, wire pf anchor, and ENABLE strict Kill Switch
   sudo vpn-ks off         — disable Kill Switch, clear anchor file, and release pf token
   sudo vpn-ks boot        — fast offline boot activation from cached /etc/pf.anchors tables (used by LaunchDaemon)
@@ -42,6 +43,7 @@ from typing import List, Set, Tuple
 HOME = Path(os.path.expanduser(f"~{os.environ.get('SUDO_USER', '')}")) if os.environ.get("SUDO_USER") else Path.home()
 APP_SUPPORT_DIR = HOME / "Library" / "Application Support" / "vpn-ks"
 CUSTOM_DIRECT_FILE = APP_SUPPORT_DIR / "direct-domains.txt"
+LEARNED_DIRECT_FILE = APP_SUPPORT_DIR / "learned_direct_subdomains.txt"
 
 # Standard macOS client directories (auto-detected if present)
 CLASH_MI_DIR = HOME / "Library" / "Group Containers" / "group.com.nebula.clashmi"
@@ -74,12 +76,6 @@ FAKE_IP_NETS = (
     ipaddress.ip_network("198.18.0.0/15"),
     ipaddress.ip_network("172.19.0.0/16"),
 )
-COMMON_DIRECT_SUBDOMAINS = (
-    "www", "api", "graphql", "sso", "auth", "id", "login",
-    "hd", "lk", "online", "m", "app", "static", "cdn",
-    "pay", "plus", "api.plus", "account", "my",
-)
-MAX_PASSIVE_SUBDOMAINS_PER_DOMAIN = 80
 
 
 def is_fake_ip(ip_obj: ipaddress.IPv4Address) -> bool:
@@ -191,31 +187,6 @@ def _matches_any_root(host: str, roots: Set[str]) -> bool:
     return False
 
 
-def discover_passive_subdomains(root_domain: str) -> Set[str]:
-    """Best-effort passive DNS subdomain name discovery (names strictly scoped to *.root_domain;
-    IPs are NEVER trusted from third-party APIs — only resolved via our own DoH resolver)."""
-    found: Set[str] = set()
-    try:
-        url = f"https://api.hackertarget.com/hostsearch/?q={urllib.parse.quote(root_domain)}"
-        req = urllib.request.Request(url, headers={"User-Agent": "vpn-ks/1.0"})
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(req, timeout=3.5) as resp:
-            body = resp.read(65536).decode("utf-8", errors="ignore")
-        for line in body.splitlines():
-            if "," not in line:
-                continue
-            cand = line.split(",", 1)[0].strip().lower().rstrip(".")
-            if not cand or not re.match(r"^[a-z0-9.-]+$", cand):
-                continue
-            if cand == root_domain or cand.endswith("." + root_domain):
-                found.add(cand)
-                if len(found) >= MAX_PASSIVE_SUBDOMAINS_PER_DOMAIN:
-                    break
-    except Exception:
-        pass
-    return found
-
-
 def extract_direct_subdomains_from_clashmi_log(allowed_roots: Set[str]) -> Set[str]:
     """Self-learn real DIRECT subdomains observed in Clash Mi service_core.log, strictly scoped to active roots."""
     found: Set[str] = set()
@@ -231,7 +202,7 @@ def extract_direct_subdomains_from_clashmi_log(allowed_roots: Set[str]) -> Set[s
                 f.seek(size - 262144)
             tail = f.read().decode("utf-8", errors="ignore")
         for line in tail.splitlines():
-            if "dial DIRECT" not in line:
+            if "dial DIRECT" not in line and "using DIRECT" not in line:
                 continue
             m = re.search(r"-->\s*([A-Za-z0-9.-]+):\d+", line)
             if not m:
@@ -244,24 +215,95 @@ def extract_direct_subdomains_from_clashmi_log(allowed_roots: Set[str]) -> Set[s
     return found
 
 
+def load_active_base_direct_domains() -> Set[str]:
+    """Collect active root DIRECT domains from user files and Clash profiles."""
+    base_direct_domains: Set[str] = set()
+    for dfile in (
+        CUSTOM_DIRECT_FILE,
+        OPTIONAL_HUB_DIR / "rules" / "direct-domains.txt",
+        OPTIONAL_HUB_DIR / ".generated" / "direct-domains-merged.txt",
+    ):
+        if dfile.exists():
+            for line in dfile.read_text(encoding="utf-8", errors="ignore").splitlines():
+                h = line.split("#", 1)[0].strip().lower()
+                if h:
+                    base_direct_domains.add(h)
+
+    for profiles_dir in (VERGE_DATA_DIR / "profiles", CLASH_MI_DIR / "profiles"):
+        if profiles_dir.exists():
+            for f in profiles_dir.glob("*.yaml"):
+                try:
+                    for d in extract_direct_domains_from_rules_text(f.read_text(encoding="utf-8", errors="ignore")):
+                        base_direct_domains.add(d)
+                except Exception:
+                    pass
+    return base_direct_domains
+
+
 def expand_direct_hosts(base_domains: Set[str]) -> Set[str]:
-    """Expand base DIRECT domains via common prefixes + passive subdomain names + Clash Mi log self-learning."""
+    """Combine active DIRECT domains with strictly scoped learned subdomains (from real-time watcher + Clash Mi log).
+    Zero third-party APIs and zero prefix guessing; deactivated/removed roots are automatically purged."""
     if not base_domains:
         return set()
     expanded: Set[str] = set(base_domains)
     for d in base_domains:
-        for pref in COMMON_DIRECT_SUBDOMAINS:
-            if not d.startswith(pref + "."):
-                expanded.add(f"{pref}.{d}")
+        if not d.startswith("www."):
+            expanded.add(f"www.{d}")
 
-    # Passive discovery in parallel across base domains (best-effort, strictly scoped to *.domain)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-        for subs in ex.map(discover_passive_subdomains, sorted(base_domains)):
-            expanded |= subs
+    # Load persisted learned subdomains strictly matching currently active base_domains
+    learned: Set[str] = set()
+    if LEARNED_DIRECT_FILE.exists():
+        for line in LEARNED_DIRECT_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+            cand = line.strip().lower().rstrip(".")
+            if cand and re.match(r"^[a-z0-9.-]+$", cand) and _matches_any_root(cand, base_domains):
+                learned.add(cand)
 
-    # Self-learn any recently seen DIRECT subdomains from Clash Mi log (strictly scoped to base_domains)
-    expanded |= extract_direct_subdomains_from_clashmi_log(base_domains)
+    # Also harvest any recently seen DIRECT subdomains from Clash Mi log (strictly scoped to base_domains)
+    learned |= extract_direct_subdomains_from_clashmi_log(base_domains)
+
+    # Persist pruned & updated learned list cleanly
+    try:
+        APP_SUPPORT_DIR.mkdir(parents=True, exist_ok=True)
+        _chown_if_sudo(APP_SUPPORT_DIR)
+        LEARNED_DIRECT_FILE.write_text("\n".join(sorted(learned)) + ("\n" if learned else ""), encoding="utf-8")
+        _chown_if_sudo(LEARNED_DIRECT_FILE)
+    except OSError:
+        pass
+
+    expanded |= learned
     return expanded
+
+
+def do_direct_sync() -> Set[str]:
+    """Fast sync of ONLY DIRECT domains & learned subdomains into <vpn_direct> (~80ms, skips VPN servers)."""
+    APP_SUPPORT_DIR.mkdir(parents=True, exist_ok=True)
+    _chown_if_sudo(APP_SUPPORT_DIR)
+
+    base_direct_domains = load_active_base_direct_domains()
+    direct_ips: Set[str] = set()
+    if base_direct_domains:
+        direct_hosts = expand_direct_hosts(base_direct_domains)
+        print(f"[..] Resolving DIRECT domains ({len(base_direct_domains)} base, {len(direct_hosts)} total)...")
+        direct_ips, _ = resolve_hosts_to_ipv4(direct_hosts)
+        print(f"[OK] Resolved {len(direct_ips)} IPv4 DIRECT addresses")
+    else:
+        # Prune learned file cleanly when no direct domains are active
+        if LEARNED_DIRECT_FILE.exists():
+            try:
+                LEARNED_DIRECT_FILE.write_text("", encoding="utf-8")
+                _chown_if_sudo(LEARNED_DIRECT_FILE)
+            except OSError:
+                pass
+        print("[OK] No active DIRECT domains (0 addresses)")
+
+    PF_DIRECT_LOCAL.write_text("\n".join(sorted(direct_ips)) + ("\n" if direct_ips else ""), encoding="utf-8")
+    _chown_if_sudo(PF_DIRECT_LOCAL)
+
+    if os.geteuid() == 0 and PF_DIRECT_ETC.parent.exists():
+        shutil.copy2(PF_DIRECT_LOCAL, PF_DIRECT_ETC)
+        subprocess.run(["pfctl", "-a", ANCHOR_NAME, "-t", "vpn_direct", "-T", "replace", "-f", str(PF_DIRECT_ETC)], capture_output=True)
+
+    return direct_ips
 
 
 def _chown_if_sudo(path: Path) -> None:
@@ -347,51 +389,20 @@ def do_sync() -> Tuple[Set[str], Set[str]]:
     # 3. Optional AdGuard VPN macOS endpoints (if installed)
     vpn_hosts |= extract_adguard_endpoints()
 
-    # 4. DIRECT domains (custom list + optional vpn-hub rules & merged list + Clash profile DIRECT rules)
-    base_direct_domains: Set[str] = set()
-    for dfile in (
-        CUSTOM_DIRECT_FILE,
-        OPTIONAL_HUB_DIR / "rules" / "direct-domains.txt",
-        OPTIONAL_HUB_DIR / ".generated" / "direct-domains-merged.txt",
-    ):
-        if dfile.exists():
-            for line in dfile.read_text(encoding="utf-8", errors="ignore").splitlines():
-                h = line.split("#", 1)[0].strip().lower()
-                if h:
-                    base_direct_domains.add(h)
-
-    for profiles_dir in (VERGE_DATA_DIR / "profiles", CLASH_MI_DIR / "profiles"):
-        if profiles_dir.exists():
-            for f in profiles_dir.glob("*.yaml"):
-                try:
-                    for d in extract_direct_domains_from_rules_text(f.read_text(encoding="utf-8", errors="ignore")):
-                        base_direct_domains.add(d)
-                except Exception:
-                    pass
-
+    # 4. DIRECT domains (custom list + learned subdomains strictly scoped to active roots)
     print(f"[..] Resolving VPN servers ({len(vpn_hosts)} hosts)...")
     vpn_ips, vpn_fail = resolve_hosts_to_ipv4(vpn_hosts)
     print(f"[OK] Resolved {len(vpn_ips)} IPv4 VPN servers (unresolved: {vpn_fail})")
 
-    direct_ips: Set[str] = set()
-    if base_direct_domains:
-        direct_hosts = expand_direct_hosts(base_direct_domains)
-        print(f"[..] Resolving DIRECT domains ({len(base_direct_domains)} base -> {len(direct_hosts)} candidates)...")
-        direct_ips, _ = resolve_hosts_to_ipv4(direct_hosts)
-        print(f"[OK] Resolved {len(direct_ips)} IPv4 DIRECT addresses")
-
     PF_VPN_SERVERS_LOCAL.write_text("\n".join(sorted(vpn_ips)) + ("\n" if vpn_ips else ""), encoding="utf-8")
-    PF_DIRECT_LOCAL.write_text("\n".join(sorted(direct_ips)) + ("\n" if direct_ips else ""), encoding="utf-8")
     _chown_if_sudo(PF_VPN_SERVERS_LOCAL)
-    _chown_if_sudo(PF_DIRECT_LOCAL)
 
-    # If root and pf anchor dir exists, hot-reload live pf tables atomically
+    # If root and pf anchor dir exists, hot-reload live <vpn_servers> table atomically
     if os.geteuid() == 0 and PF_VPN_SERVERS_ETC.parent.exists():
         shutil.copy2(PF_VPN_SERVERS_LOCAL, PF_VPN_SERVERS_ETC)
-        shutil.copy2(PF_DIRECT_LOCAL, PF_DIRECT_ETC)
         subprocess.run(["pfctl", "-a", ANCHOR_NAME, "-t", "vpn_servers", "-T", "replace", "-f", str(PF_VPN_SERVERS_ETC)], capture_output=True)
-        subprocess.run(["pfctl", "-a", ANCHOR_NAME, "-t", "vpn_direct", "-T", "replace", "-f", str(PF_DIRECT_ETC)], capture_output=True)
 
+    direct_ips = do_direct_sync()
     return vpn_ips, direct_ips
 
 
@@ -720,13 +731,16 @@ def cmd_uninstall() -> int:
 
 
 def main() -> int:
-    valid_cmds = ("sync", "on", "off", "boot", "boot-enable", "boot-disable", "status", "uninstall")
+    valid_cmds = ("sync", "direct-sync", "on", "off", "boot", "boot-enable", "boot-disable", "status", "uninstall")
     if len(sys.argv) < 2 or sys.argv[1] not in valid_cmds:
         print(__doc__)
         return 1
     cmd = sys.argv[1]
     if cmd == "sync":
         do_sync()
+        return 0
+    if cmd == "direct-sync":
+        do_direct_sync()
         return 0
     if cmd == "on":
         return cmd_on()
