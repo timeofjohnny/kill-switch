@@ -37,6 +37,13 @@ struct DirectDomainEntry: Identifiable, Equatable {
     var enabled: Bool
 }
 
+struct DirectSuggestion: Identifiable, Equatable {
+    var id: String { rootDomain }
+    let rootDomain: String
+    let sampleHost: String
+    let count: Int
+}
+
 struct CommandResult {
     let exitCode: Int32
     let stdout: String
@@ -52,6 +59,7 @@ final class KillSwitchStore: ObservableObject {
     @Published var bootEnabled: Bool = false
     @Published var helperNeedsUpdate: Bool = false
     @Published var directDomains: [DirectDomainEntry] = []
+    @Published var suggestions: [DirectSuggestion] = []
     @Published var directNotice: String?
     @Published var isBusy: Bool = false
     @Published var busyLabel: String = ""
@@ -249,8 +257,109 @@ final class KillSwitchStore: ObservableObject {
         }
     }
 
+    private static let browserKeywords = [
+        "chrome", "safari", "webkit", "firefox", "arc", "brave",
+        "edge", "vivaldi", "opera", "yandex", "orion", "zen",
+    ]
+
+    /// Global shared CDNs & big tech domains that must NEVER be suggested for DIRECT bypass (privacy guard).
+    private static let neverSuggestRoots: Set<String> = [
+        "cloudflare.com", "cloudflare.net", "googleapis.com", "gstatic.com", "google.com",
+        "googletagmanager.com", "google-analytics.com", "doubleclick.net", "googlesyndication.com",
+        "cloudfront.net", "amazonaws.com", "akamaized.net", "akamaihd.net", "akamai.net",
+        "fastly.net", "jsdelivr.net", "unpkg.com", "cdnjs.com",
+        "apple.com", "icloud.com", "mzstatic.com", "cdn-apple.com",
+        "microsoft.com", "live.com", "office.com", "azureedge.net",
+        "github.com", "githubusercontent.com", "tailscale.com",
+        "facebook.com", "fbcdn.net", "sentry.io", "datadoghq.com",
+    ]
+
+    private static let dismissedPrefKey = "dismissedDirectSuggestions"
+
+    private var dismissedSuggestions: Set<String> {
+        get { Set(UserDefaults.standard.stringArray(forKey: Self.dismissedPrefKey) ?? []) }
+        set { UserDefaults.standard.set(Array(newValue).sorted(), forKey: Self.dismissedPrefKey) }
+    }
+
+    func dismissSuggestion(_ root: String) {
+        var cur = dismissedSuggestions
+        cur.insert(root)
+        dismissedSuggestions = cur
+        suggestions.removeAll { $0.rootDomain == root }
+    }
+
+    func scanVpnTimeoutSuggestions() {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let logURL = home.appendingPathComponent("Library/Group Containers/group.com.nebula.clashmi/service_core.log")
+        guard let fh = try? FileHandle(forReadingFrom: logURL) else {
+            suggestions = []
+            return
+        }
+        defer { try? fh.close() }
+        let fileSize = (try? fh.seekToEnd()) ?? 0
+        let startOffset = fileSize > 262_144 ? fileSize - 262_144 : 0
+        try? fh.seek(toOffset: startOffset)
+        let data = (try? fh.readToEnd()) ?? Data()
+        let text = String(data: data, encoding: .utf8) ?? ""
+
+        let existing = Set(directDomains.map { $0.domain })
+        let dismissed = dismissedSuggestions
+
+        var counts: [String: Int] = [:]
+        var samples: [String: String] = [:]
+
+        for line in text.components(separatedBy: .newlines) {
+            guard let parsed = Self.extractTimedOutBrowserHost(from: line) else { continue }
+            let root = Self.rootDomainIfSubdomain(parsed) ?? parsed
+            if Self.neverSuggestRoots.contains(root) { continue }
+            if existing.contains(root) || existing.contains(parsed) { continue }
+            if dismissed.contains(root) { continue }
+            counts[root, default: 0] += 1
+            if samples[root] == nil || parsed != root {
+                samples[root] = parsed
+            }
+        }
+
+        suggestions = counts
+            .map { DirectSuggestion(rootDomain: $0.key, sampleHost: samples[$0.key] ?? $0.key, count: $0.value) }
+            .sorted { ($0.count, $0.rootDomain) > ($1.count, $1.rootDomain) }
+            .prefix(8)
+            .map { $0 }
+    }
+
+    private static func extractTimedOutBrowserHost(from line: String) -> String? {
+        guard line.contains("(match Match/)"),
+              !line.contains("dial DIRECT"),
+              !line.contains("dns resolve failed") else {
+            return nil
+        }
+        let isTimeout = line.contains("context deadline exceeded")
+            || line.contains("i/o timeout")
+            || line.contains("connection refused")
+            || line.contains("EOF")
+        guard isTimeout else { return nil }
+
+        // Require a browser process name (filters out Tailscale, background updaters, bots)
+        guard let openParen = line.range(of: "172.19.0.1:") ?? line.range(of: "198.18.0.1:") else {
+            return nil
+        }
+        let afterIP = line[openParen.upperBound...]
+        guard let pStart = afterIP.firstIndex(of: "("),
+              let arrow = afterIP.range(of: "-->") else {
+            return nil
+        }
+        let procChunk = afterIP[pStart..<arrow.lowerBound].lowercased()
+        guard Self.browserKeywords.contains(where: { procChunk.contains($0) }) else {
+            return nil
+        }
+
+        let afterArrow = afterIP[arrow.upperBound...].trimmingCharacters(in: .whitespaces)
+        guard let token = afterArrow.split(separator: " ").first else { return nil }
+        let rawHost = token.split(separator: ":").first.map(String.init) ?? ""
+        return Self.normalizeDomain(rawHost)
+    }
+
     private func handleMihomoLogPayload(_ raw: String) {
-        guard raw.contains("dial DIRECT") || raw.contains("using DIRECT") else { return }
         // Parse JSON payload if present, or scan raw line
         var line = raw
         if let data = raw.data(using: .utf8),
@@ -258,6 +367,26 @@ final class KillSwitchStore: ObservableObject {
            let p = obj["payload"] as? String {
             line = p
         }
+
+        // Also capture live browser VPN timeouts as opt-in Direct Domain suggestions
+        if let timedOutHost = Self.extractTimedOutBrowserHost(from: line) {
+            let root = Self.rootDomainIfSubdomain(timedOutHost) ?? timedOutHost
+            let existing = Set(directDomains.map { $0.domain })
+            if !Self.neverSuggestRoots.contains(root)
+                && !existing.contains(root)
+                && !existing.contains(timedOutHost)
+                && !dismissedSuggestions.contains(root) {
+                if let idx = suggestions.firstIndex(where: { $0.rootDomain == root }) {
+                    let prev = suggestions[idx]
+                    suggestions[idx] = DirectSuggestion(rootDomain: root, sampleHost: timedOutHost, count: prev.count + 1)
+                } else {
+                    suggestions.insert(DirectSuggestion(rootDomain: root, sampleHost: timedOutHost, count: 1), at: 0)
+                    if suggestions.count > 8 { suggestions = Array(suggestions.prefix(8)) }
+                }
+            }
+        }
+
+        guard line.contains("dial DIRECT") || line.contains("using DIRECT") else { return }
         guard let arrow = line.range(of: "-->") else { return }
         let afterArrow = line[arrow.upperBound...].trimmingCharacters(in: .whitespaces)
         guard let token = afterArrow.split(separator: " ").first else { return }
@@ -658,6 +787,7 @@ final class KillSwitchStore: ObservableObject {
 
     func refresh(silent: Bool = false) {
         loadDirectDomains()
+        scanVpnTimeoutSuggestions()
         checkHelperUpToDate()
         if !silent {
             errorMessage = nil
@@ -1128,12 +1258,19 @@ struct ContentView: View {
             Button {
                 store.directNotice = nil
                 store.loadDirectDomains()
+                store.scanVpnTimeoutSuggestions()
                 showDirectDomains = true
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "globe")
                     Text(L("Direct Domains", "Исключения доменов"))
                     Spacer()
+                    if !store.suggestions.isEmpty {
+                        Circle()
+                            .fill(Color.orange)
+                            .frame(width: 6, height: 6)
+                            .help(L("Timed-out domains detected", "Найдены подвисающие домены"))
+                    }
                     Text(store.directDomainsBadgeText)
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
@@ -1431,9 +1568,74 @@ struct DirectDomainsSheet: View {
                         .stroke(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 1)
                 )
             }
+
+            if !store.suggestions.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Image(systemName: "sparkles")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                        Text(L("Timed out over VPN (add to Direct?)", "Подвисали через VPN (добавить в Direct?)"))
+                            .font(.caption)
+                            .fontWeight(.semibold)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button {
+                            store.scanVpnTimeoutSuggestions()
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help(L("Rescan Clash log", "Пересканировать лог Clash"))
+                    }
+
+                    ScrollView {
+                        LazyVStack(spacing: 4) {
+                            ForEach(store.suggestions) { item in
+                                HStack(spacing: 8) {
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(item.rootDomain)
+                                            .font(.system(.caption, design: .monospaced))
+                                            .fontWeight(.medium)
+                                            .lineLimit(1)
+                                        Text("\(item.sampleHost) • \(item.count)×")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                    Spacer()
+                                    Button(L("Add", "Добавить")) {
+                                        submitSpecific(item.rootDomain)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                    .disabled(store.isBusy)
+
+                                    Button {
+                                        store.dismissSuggestion(item.rootDomain)
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.caption2)
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help(L("Dismiss", "Скрыть"))
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 118)
+                }
+            }
         }
         .padding(16)
-        .frame(width: 360, height: 360)
+        .frame(width: 380, height: store.suggestions.isEmpty ? 360 : 480)
     }
 
     private func submitDefault() {
