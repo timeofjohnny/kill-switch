@@ -198,7 +198,64 @@ final class KillSwitchStore: ObservableObject {
             let sec = (obj["secret"] as? String) ?? ""
             return (ctrl, sec)
         }
+        // Fallback: Clash Verge Rev runtime config
+        let vergeCfg = home.appendingPathComponent("Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml")
+        if let txt = try? String(contentsOf: vergeCfg, encoding: .utf8) {
+            var ctrl = ""
+            var sec = ""
+            for line in txt.components(separatedBy: .newlines) {
+                let t = line.trimmingCharacters(in: .whitespaces)
+                if t.hasPrefix("external-controller:") {
+                    ctrl = String(t.dropFirst("external-controller:".count))
+                        .trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
+                } else if t.hasPrefix("secret:") {
+                    sec = String(t.dropFirst("secret:".count))
+                        .trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
+                }
+            }
+            if !ctrl.isEmpty {
+                return (ctrl, sec)
+            }
+        }
         return nil
+    }
+
+    /// Hot-reloads the local `my-direct` rule-provider in Mihomo (zero TUN drop, zero connection resets).
+    private func hotReloadMihomoDirectProvider() -> Bool {
+        guard let ctrl = discoverMihomoController(),
+              let url = URL(string: "http://\(ctrl.hostPort)/providers/rules/my-direct") else {
+            return false
+        }
+        var req = URLRequest(url: url, timeoutInterval: 2.0)
+        req.httpMethod = "PUT"
+        if !ctrl.secret.isEmpty {
+            req.setValue("Bearer \(ctrl.secret)", forHTTPHeaderField: "Authorization")
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.connectionProxyDictionary = [:]
+        let sem = DispatchSemaphore(value: 0)
+        var ok = false
+        URLSession(configuration: cfg).dataTask(with: req) { _, resp, err in
+            if err == nil, let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                ok = true
+            }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 2.5)
+
+        // Flush Mihomo DNS cache so newly added/removed Direct Domains immediately re-evaluate nameserver-policy
+        // (does NOT drop active TCP/UDP connections or fake-ip mappings)
+        if ok, let flushURL = URL(string: "http://\(ctrl.hostPort)/cache/dns/flush") {
+            var freq = URLRequest(url: flushURL, timeoutInterval: 1.5)
+            freq.httpMethod = "POST"
+            if !ctrl.secret.isEmpty {
+                freq.setValue("Bearer \(ctrl.secret)", forHTTPHeaderField: "Authorization")
+            }
+            let fsem = DispatchSemaphore(value: 0)
+            URLSession(configuration: cfg).dataTask(with: freq) { _, _, _ in fsem.signal() }.resume()
+            _ = fsem.wait(timeout: .now() + 1.5)
+        }
+        return ok
     }
 
     private func syncMihomoWatcherLifecycle() {
@@ -1080,6 +1137,10 @@ final class KillSwitchStore: ObservableObject {
     }
 
     private func applyDirectDomainsUpdate(_ updated: [DirectDomainEntry]) {
+        let prevEnabled = Set(directDomains.filter { $0.enabled }.map { $0.domain })
+        let nextEnabled = Set(updated.filter { $0.enabled }.map { $0.domain })
+        let isRemovingOrDisabling = !prevEnabled.subtracting(nextEnabled).isEmpty
+
         do {
             try writeDirectDomainsFile(updated)
         } catch {
@@ -1094,6 +1155,7 @@ final class KillSwitchStore: ObservableObject {
         onStateChange?()
 
         let buildScript = vpnHubBuildScriptPath
+        let syncCmd = helperNeedsUpdate ? "sync" : "direct-sync"
 
         DispatchQueue.global(qos: .userInitiated).async {
             var rebuiltHub = false
@@ -1126,31 +1188,54 @@ final class KillSwitchStore: ObservableObject {
                 }
             }
 
+            // Zero-leak ordering:
+            // - When removing/disabling: hot-reload Mihomo FIRST (route back through VPN), then prune pf <vpn_direct>.
+            // - When adding/enabling: sync pf <vpn_direct> FIRST, then hot-reload Mihomo so SYN #1 never races pf.
+            var hotReloaded = false
+            if isRemovingOrDisabling && buildErr == nil {
+                hotReloaded = self.hotReloadMihomoDirectProvider()
+            }
+
             DispatchQueue.main.async {
-                let syncCmd = self.helperNeedsUpdate ? "sync" : "direct-sync"
                 self.runHelper([syncCmd]) { [weak self] res in
                     guard let self = self else { return }
-                    self.isBusy = false
-                    self.busyLabel = ""
-                    if let be = buildErr, !be.isEmpty {
-                        self.errorMessage = "build_config.py: \(be)"
-                    } else if res.exitCode != 0 {
-                        let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                        self.errorMessage = msg.isEmpty
-                            ? L("pf sync failed (exit \(res.exitCode))", "Ошибка синхронизации pf (код \(res.exitCode))")
-                            : msg
-                    } else if rebuiltHub {
-                        self.directNotice = L(
-                            "Saved, configs updated & pf synced. Reconnect Clash Mi to apply routing.",
-                            "Сохранено, конфиги и pf обновлены. Переподключите Connect в Clash Mi."
-                        )
-                    } else {
-                        self.directNotice = L(
-                            "Saved & synced to pf (<vpn_direct>).",
-                            "Сохранено и синхронизировано с pf (<vpn_direct>)."
-                        )
+                    let finishUI = { (reloaded: Bool) in
+                        self.isBusy = false
+                        self.busyLabel = ""
+                        if let be = buildErr, !be.isEmpty {
+                            self.errorMessage = "build_config.py: \(be)"
+                        } else if res.exitCode != 0 {
+                            let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                            self.errorMessage = msg.isEmpty
+                                ? L("pf sync failed (exit \(res.exitCode))", "Ошибка синхронизации pf (код \(res.exitCode))")
+                                : msg
+                        } else if reloaded {
+                            self.directNotice = L(
+                                "Applied live to Clash & pf (no reconnect needed).",
+                                "Применено на лету в Clash и pf (без переподключения)."
+                            )
+                        } else if rebuiltHub {
+                            self.directNotice = L(
+                                "Saved & synced to pf. Reconnect Clash Mi once to activate instant reload.",
+                                "Сохранено и синхронизировано с pf. Переподключите Clash Mi один раз для горячего обновления."
+                            )
+                        } else {
+                            self.directNotice = L(
+                                "Saved & synced to pf (<vpn_direct>).",
+                                "Сохранено и синхронизировано с pf (<vpn_direct>)."
+                            )
+                        }
+                        self.refresh(silent: true)
                     }
-                    self.refresh(silent: true)
+
+                    if !isRemovingOrDisabling && buildErr == nil && res.exitCode == 0 {
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            let reloaded = self.hotReloadMihomoDirectProvider()
+                            DispatchQueue.main.async { finishUI(reloaded) }
+                        }
+                    } else {
+                        finishUI(hotReloaded)
+                    }
                 }
             }
         }
