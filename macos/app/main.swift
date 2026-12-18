@@ -270,10 +270,23 @@ final class KillSwitchStore: ObservableObject {
             hostPart == root || hostPart.hasSuffix("." + root)
         }
         guard matched else { return }
-        if learnedDirectHosts.contains(hostPart) { return }
 
-        learnedDirectHosts.insert(hostPart)
-        persistLearnedDirectHost(hostPart)
+        // Also extract exact dial IP (handles Geo-DNS / round-robin mismatch between Mihomo & DoH)
+        var observedIP: String? = nil
+        if let regex = try? NSRegularExpression(pattern: #"dial (?:tcp|udp)\s+(\d{1,3}(?:\.\d{1,3}){3}):\d+"#),
+           let m = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+           let r = Range(m.range(at: 1), in: line) {
+            let ip = String(line[r])
+            if !ip.hasPrefix("127.") && !ip.hasPrefix("10.") && !ip.hasPrefix("192.168.") && !ip.hasPrefix("172.19.") && !ip.hasPrefix("198.18.") {
+                observedIP = ip
+            }
+        }
+
+        let entryKey = observedIP.map { "\(hostPart) \($0)" } ?? hostPart
+        if learnedDirectHosts.contains(entryKey) { return }
+
+        learnedDirectHosts.insert(entryKey)
+        persistLearnedDirectHost(entryKey)
         scheduleDebouncedDirectSync()
     }
 

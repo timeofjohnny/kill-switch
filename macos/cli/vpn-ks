@@ -187,14 +187,16 @@ def _matches_any_root(host: str, roots: Set[str]) -> bool:
     return False
 
 
-def extract_direct_subdomains_from_clashmi_log(allowed_roots: Set[str]) -> Set[str]:
-    """Self-learn real DIRECT subdomains observed in Clash Mi service_core.log, strictly scoped to active roots."""
-    found: Set[str] = set()
+def extract_direct_from_clashmi_log(allowed_roots: Set[str]) -> Tuple[Set[str], Set[Tuple[str, str]]]:
+    """Self-learn real DIRECT subdomains AND exact Mihomo dial IPs (handles Geo-DNS / round-robin mismatch)
+    from Clash Mi service_core.log, strictly scoped to currently active roots."""
+    hosts: Set[str] = set()
+    host_ips: Set[Tuple[str, str]] = set()
     if not allowed_roots:
-        return found
+        return hosts, host_ips
     log_path = CLASH_MI_DIR / "service_core.log"
     if not log_path.exists():
-        return found
+        return hosts, host_ips
     try:
         size = log_path.stat().st_size
         with open(log_path, "rb") as f:
@@ -208,11 +210,20 @@ def extract_direct_subdomains_from_clashmi_log(allowed_roots: Set[str]) -> Set[s
             if not m:
                 continue
             cand = m.group(1).strip().lower().rstrip(".")
-            if _matches_any_root(cand, allowed_roots):
-                found.add(cand)
+            if not _matches_any_root(cand, allowed_roots):
+                continue
+            hosts.add(cand)
+            mip = re.search(r"dial (?:tcp|udp)\s+(\d{1,3}(?:\.\d{1,3}){3}):\d+", line)
+            if mip:
+                try:
+                    ip_obj = ipaddress.ip_address(mip.group(1))
+                    if ip_obj.version == 4 and not ip_obj.is_loopback and not ip_obj.is_private and not is_fake_ip(ip_obj):
+                        host_ips.add((cand, str(ip_obj)))
+                except ValueError:
+                    pass
     except Exception:
         pass
-    return found
+    return hosts, host_ips
 
 
 def load_active_base_direct_domains() -> Set[str]:
@@ -240,51 +251,69 @@ def load_active_base_direct_domains() -> Set[str]:
     return base_direct_domains
 
 
-def expand_direct_hosts(base_domains: Set[str]) -> Set[str]:
-    """Combine active DIRECT domains with strictly scoped learned subdomains (from real-time watcher + Clash Mi log).
-    Zero third-party APIs and zero prefix guessing; deactivated/removed roots are automatically purged."""
+def expand_direct_hosts(base_domains: Set[str]) -> Tuple[Set[str], Set[str]]:
+    """Combine active DIRECT domains with strictly scoped learned subdomains & Geo-DNS dial IPs
+    (from real-time watcher + Clash Mi log). Zero third-party APIs; deactivated/removed roots are purged."""
     if not base_domains:
-        return set()
+        return set(), set()
     expanded: Set[str] = set(base_domains)
     for d in base_domains:
         if not d.startswith("www."):
             expanded.add(f"www.{d}")
 
-    # Load persisted learned subdomains strictly matching currently active base_domains
-    learned: Set[str] = set()
+    # Load persisted learned lines: either "sub.domain.tld" or "sub.domain.tld 1.2.3.4"
+    learned_hosts: Set[str] = set()
+    learned_pairs: Set[Tuple[str, str]] = set()
     if LEARNED_DIRECT_FILE.exists():
-        for line in LEARNED_DIRECT_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
-            cand = line.strip().lower().rstrip(".")
-            if cand and re.match(r"^[a-z0-9.-]+$", cand) and _matches_any_root(cand, base_domains):
-                learned.add(cand)
+        for raw_line in LEARNED_DIRECT_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+            parts = raw_line.strip().split()
+            if not parts:
+                continue
+            cand = parts[0].lower().rstrip(".")
+            if not (cand and re.match(r"^[a-z0-9.-]+$", cand) and _matches_any_root(cand, base_domains)):
+                continue
+            learned_hosts.add(cand)
+            if len(parts) >= 2:
+                try:
+                    ip_obj = ipaddress.ip_address(parts[1])
+                    if ip_obj.version == 4 and not ip_obj.is_loopback and not ip_obj.is_private and not is_fake_ip(ip_obj):
+                        learned_pairs.add((cand, str(ip_obj)))
+                except ValueError:
+                    pass
 
-    # Also harvest any recently seen DIRECT subdomains from Clash Mi log (strictly scoped to base_domains)
-    learned |= extract_direct_subdomains_from_clashmi_log(base_domains)
+    # Harvest recently seen DIRECT subdomains & exact Geo-DNS dial IPs from Clash Mi log
+    log_hosts, log_pairs = extract_direct_from_clashmi_log(base_domains)
+    learned_hosts |= log_hosts
+    learned_pairs |= log_pairs
 
-    # Persist pruned & updated learned list cleanly
+    # Persist pruned & updated learned list cleanly (paired entries + host-only entries)
     try:
         APP_SUPPORT_DIR.mkdir(parents=True, exist_ok=True)
         _chown_if_sudo(APP_SUPPORT_DIR)
-        LEARNED_DIRECT_FILE.write_text("\n".join(sorted(learned)) + ("\n" if learned else ""), encoding="utf-8")
+        paired_hosts = {h for h, _ in learned_pairs}
+        out_lines = sorted({f"{h} {ip}" for h, ip in learned_pairs} | (learned_hosts - paired_hosts))
+        LEARNED_DIRECT_FILE.write_text("\n".join(out_lines) + ("\n" if out_lines else ""), encoding="utf-8")
         _chown_if_sudo(LEARNED_DIRECT_FILE)
     except OSError:
         pass
 
-    expanded |= learned
-    return expanded
+    expanded |= learned_hosts
+    pinned_ips = {ip for _, ip in learned_pairs}
+    return expanded, pinned_ips
 
 
 def do_direct_sync() -> Set[str]:
-    """Fast sync of ONLY DIRECT domains & learned subdomains into <vpn_direct> (~80ms, skips VPN servers)."""
+    """Fast sync of ONLY DIRECT domains, learned subdomains & Geo-DNS dial IPs into <vpn_direct>."""
     APP_SUPPORT_DIR.mkdir(parents=True, exist_ok=True)
     _chown_if_sudo(APP_SUPPORT_DIR)
 
     base_direct_domains = load_active_base_direct_domains()
     direct_ips: Set[str] = set()
     if base_direct_domains:
-        direct_hosts = expand_direct_hosts(base_direct_domains)
-        print(f"[..] Resolving DIRECT domains ({len(base_direct_domains)} base, {len(direct_hosts)} total)...")
-        direct_ips, _ = resolve_hosts_to_ipv4(direct_hosts)
+        direct_hosts, pinned_ips = expand_direct_hosts(base_direct_domains)
+        print(f"[..] Resolving DIRECT domains ({len(base_direct_domains)} base, {len(direct_hosts)} hosts, {len(pinned_ips)} pinned Geo-DNS IPs)...")
+        resolved_ips, _ = resolve_hosts_to_ipv4(direct_hosts)
+        direct_ips = resolved_ips | pinned_ips
         print(f"[OK] Resolved {len(direct_ips)} IPv4 DIRECT addresses")
     else:
         # Prune learned file cleanly when no direct domains are active
