@@ -37,7 +37,7 @@ struct DirectDomainEntry: Identifiable, Equatable {
     var enabled: Bool
 }
 
-struct DirectSuggestion: Identifiable, Equatable {
+struct DirectSuggestion: Identifiable, Equatable, Codable {
     var id: String { rootDomain }
     let rootDomain: String
     let sampleHost: String
@@ -45,6 +45,7 @@ struct DirectSuggestion: Identifiable, Equatable {
     let relatedDomain: String?
     let browserName: String?
     let lastTime: String?
+    let lastSeen: TimeInterval
 }
 
 struct CommandResult {
@@ -279,10 +280,26 @@ final class KillSwitchStore: ObservableObject {
     ]
 
     private static let dismissedPrefKey = "dismissedDirectSuggestions"
+    private static let cachedSuggestionsPrefKey = "cachedDirectSuggestions"
+    private static let suggestionTTLSeconds: TimeInterval = 86_400 // 24 hours
 
     private var dismissedSuggestions: Set<String> {
         get { Set(UserDefaults.standard.stringArray(forKey: Self.dismissedPrefKey) ?? []) }
         set { UserDefaults.standard.set(Array(newValue).sorted(), forKey: Self.dismissedPrefKey) }
+    }
+
+    private func loadCachedSuggestions() -> [DirectSuggestion] {
+        guard let data = UserDefaults.standard.data(forKey: Self.cachedSuggestionsPrefKey),
+              let items = try? JSONDecoder().decode([DirectSuggestion].self, from: data) else {
+            return []
+        }
+        return items
+    }
+
+    private func saveCachedSuggestions(_ items: [DirectSuggestion]) {
+        if let data = try? JSONEncoder().encode(Array(items.prefix(16))) {
+            UserDefaults.standard.set(data, forKey: Self.cachedSuggestionsPrefKey)
+        }
     }
 
     func dismissSuggestion(_ root: String) {
@@ -290,6 +307,8 @@ final class KillSwitchStore: ObservableObject {
         cur.insert(root)
         dismissedSuggestions = cur
         suggestions.removeAll { $0.rootDomain == root }
+        let remaining = loadCachedSuggestions().filter { $0.rootDomain != root }
+        saveCachedSuggestions(remaining)
     }
 
     private static func friendlyBrowserName(from procChunk: String) -> String? {
@@ -314,15 +333,26 @@ final class KillSwitchStore: ObservableObject {
         return nil
     }
 
-    private static func parseLogTimestamp(_ line: String) -> (seconds: Int, hhmm: String)? {
+    private static let logDateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return df
+    }()
+
+    private static func parseLogTimestamp(_ line: String) -> (seconds: Int, hhmm: String, epoch: TimeInterval?)? {
         // Format: "+0300 2026-12-18 16:43:37 warning ..."
+        var epoch: TimeInterval? = nil
+        if let dm = line.range(of: #"\b\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\b"#, options: .regularExpression) {
+            epoch = logDateFormatter.date(from: String(line[dm]))?.timeIntervalSince1970
+        }
         guard let m = line.range(of: #"\b(\d{2}):(\d{2}):(\d{2})\b"#, options: .regularExpression) else {
             return nil
         }
         let t = String(line[m])
         let parts = t.split(separator: ":").compactMap { Int($0) }
         guard parts.count == 3 else { return nil }
-        return (parts[0] * 3600 + parts[1] * 60 + parts[2], String(format: "%02d:%02d", parts[0], parts[1]))
+        return (parts[0] * 3600 + parts[1] * 60 + parts[2], String(format: "%02d:%02d", parts[0], parts[1]), epoch)
     }
 
     private static func extractDialIP(from line: String) -> String? {
@@ -349,26 +379,40 @@ final class KillSwitchStore: ObservableObject {
         let browser: String
         let seconds: Int?
         let hhmm: String?
+        let epoch: TimeInterval?
     }
 
     func scanVpnTimeoutSuggestions() {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let logURL = home.appendingPathComponent("Library/Group Containers/group.com.nebula.clashmi/service_core.log")
-        guard let fh = try? FileHandle(forReadingFrom: logURL) else {
-            suggestions = []
-            return
-        }
-        defer { try? fh.close() }
-        let fileSize = (try? fh.seekToEnd()) ?? 0
-        let startOffset = fileSize > 262_144 ? fileSize - 262_144 : 0
-        try? fh.seek(toOffset: startOffset)
-        let data = (try? fh.readToEnd()) ?? Data()
-        let text = String(data: data, encoding: .utf8) ?? ""
-
+        let now = Date().timeIntervalSince1970
         let existing = Set(directDomains.map { $0.domain })
         let activeRoots = Set(directDomains.filter { $0.enabled }.map { $0.domain })
         let attributionRoots = activeRoots.isEmpty ? existing : activeRoots
         let dismissed = dismissedSuggestions
+
+        // Start from persisted 24h suggestion cache so noisy background logs or log rotation don't erase recent items
+        var merged: [String: DirectSuggestion] = [:]
+        for item in loadCachedSuggestions() {
+            if now - item.lastSeen > Self.suggestionTTLSeconds { continue }
+            if Self.neverSuggestRoots.contains(item.rootDomain) { continue }
+            if existing.contains(item.rootDomain) || existing.contains(item.sampleHost) { continue }
+            if dismissed.contains(item.rootDomain) { continue }
+            merged[item.rootDomain] = item
+        }
+
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let logURL = home.appendingPathComponent("Library/Group Containers/group.com.nebula.clashmi/service_core.log")
+        var text = ""
+        if let fh = try? FileHandle(forReadingFrom: logURL) {
+            defer { try? fh.close() }
+            let fileSize = (try? fh.seekToEnd()) ?? 0
+            // Scan up to 2 MB tail so background daemon log spam doesn't push out recent browser timeouts
+            let maxTail: UInt64 = 2_097_152
+            let startOffset = fileSize > maxTail ? fileSize - maxTail : 0
+            try? fh.seek(toOffset: startOffset)
+            let data = (try? fh.readToEnd()) ?? Data()
+            text = String(data: data, encoding: .utf8) ?? ""
+        }
+
         let lines = text.components(separatedBy: .newlines)
 
         // Build local IP /24 -> direct root map from learned_direct_subdomains.txt + log DIRECT events
@@ -421,7 +465,8 @@ final class KillSwitchStore: ObservableObject {
                 ip: Self.extractDialIP(from: line),
                 browser: browser,
                 seconds: ts?.seconds,
-                hhmm: ts?.hhmm
+                hhmm: ts?.hhmm,
+                epoch: ts?.epoch
             ))
         }
 
@@ -430,14 +475,18 @@ final class KillSwitchStore: ObservableObject {
         var related: [String: String] = [:]
         var browsers: [String: String] = [:]
         var lastTimes: [String: String] = [:]
+        var lastEpochs: [String: TimeInterval] = [:]
 
         for ev in timeoutEvents {
+            let evEpoch = ev.epoch ?? now
+            if now - evEpoch > Self.suggestionTTLSeconds { continue }
             counts[ev.root, default: 0] += 1
             if samples[ev.root] == nil || ev.host != ev.root {
                 samples[ev.root] = ev.host
             }
             browsers[ev.root] = ev.browser
             if let hhmm = ev.hhmm { lastTimes[ev.root] = hhmm }
+            lastEpochs[ev.root] = max(lastEpochs[ev.root] ?? 0, evEpoch)
 
             // Signal 1: Exact IP or /24 subnet match with a known Direct Domain (highest confidence)
             if let ip = ev.ip {
@@ -490,20 +539,39 @@ final class KillSwitchStore: ObservableObject {
             }
         }
 
-        suggestions = counts
-            .map {
-                DirectSuggestion(
-                    rootDomain: $0.key,
-                    sampleHost: samples[$0.key] ?? $0.key,
-                    count: $0.value,
-                    relatedDomain: related[$0.key],
-                    browserName: browsers[$0.key],
-                    lastTime: lastTimes[$0.key]
+        for (root, cnt) in counts {
+            let scannedSample = samples[root] ?? root
+            let scannedEpoch = lastEpochs[root] ?? now
+            if let prev = merged[root] {
+                let bestSample = (scannedSample != root) ? scannedSample : prev.sampleHost
+                let bestRelated = related[root] ?? prev.relatedDomain
+                let useNewTime = scannedEpoch >= prev.lastSeen
+                merged[root] = DirectSuggestion(
+                    rootDomain: root,
+                    sampleHost: bestSample,
+                    count: max(prev.count, cnt),
+                    relatedDomain: bestRelated,
+                    browserName: useNewTime ? (browsers[root] ?? prev.browserName) : (prev.browserName ?? browsers[root]),
+                    lastTime: useNewTime ? (lastTimes[root] ?? prev.lastTime) : (prev.lastTime ?? lastTimes[root]),
+                    lastSeen: max(prev.lastSeen, scannedEpoch)
+                )
+            } else {
+                merged[root] = DirectSuggestion(
+                    rootDomain: root,
+                    sampleHost: scannedSample,
+                    count: cnt,
+                    relatedDomain: related[root],
+                    browserName: browsers[root],
+                    lastTime: lastTimes[root],
+                    lastSeen: scannedEpoch
                 )
             }
-            .sorted { ($0.count, $0.rootDomain) > ($1.count, $1.rootDomain) }
-            .prefix(8)
-            .map { $0 }
+        }
+
+        let sortedAll = merged.values
+            .sorted { ($0.count, $0.lastSeen, $0.rootDomain) > ($1.count, $1.lastSeen, $1.rootDomain) }
+        saveCachedSuggestions(sortedAll)
+        suggestions = Array(sortedAll.prefix(8))
     }
 
     private static func extractTimedOutBrowserHostAndApp(from line: String) -> (host: String, browser: String)? {
