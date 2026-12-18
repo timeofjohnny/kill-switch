@@ -35,6 +35,7 @@ struct DirectDomainEntry: Identifiable, Equatable {
     var id: String { domain }
     let domain: String
     var enabled: Bool
+    var note: String? = nil
 }
 
 struct DirectSuggestion: Identifiable, Equatable, Codable {
@@ -848,6 +849,17 @@ final class KillSwitchStore: ObservableObject {
         return active == total ? "\(active)" : "\(active)/\(total)"
     }
 
+    private static func splitDomainAndNote(_ raw: String) -> (domain: String, note: String?) {
+        let parts = raw.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
+        let domain = parts.first.map(String.init)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        let noteRaw = parts.count > 1
+            ? String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+            : ""
+        return (domain, noteRaw.isEmpty ? nil : noteRaw)
+    }
+
     func loadDirectDomains() {
         let url = directDomainsFileURL
         guard let content = try? String(contentsOf: url, encoding: .utf8) else {
@@ -859,21 +871,19 @@ final class KillSwitchStore: ObservableObject {
         for rawLine in content.components(separatedBy: .newlines) {
             let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.hasPrefix(Self.pausedPrefix) {
-                let rest = String(trimmed.dropFirst(Self.pausedPrefix.count))
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .lowercased()
-                if !rest.isEmpty && !seen.contains(rest) {
-                    seen.insert(rest)
-                    result.append(DirectDomainEntry(domain: rest, enabled: false))
+                let body = String(trimmed.dropFirst(Self.pausedPrefix.count))
+                let (dom, note) = Self.splitDomainAndNote(body)
+                if !dom.isEmpty && !seen.contains(dom) {
+                    seen.insert(dom)
+                    result.append(DirectDomainEntry(domain: dom, enabled: false, note: note))
                 }
                 continue
             }
-            let clean = trimmed.components(separatedBy: "#").first?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased() ?? ""
-            if !clean.isEmpty && !seen.contains(clean) {
-                seen.insert(clean)
-                result.append(DirectDomainEntry(domain: clean, enabled: true))
+            if trimmed.hasPrefix("#") { continue }
+            let (dom, note) = Self.splitDomainAndNote(trimmed)
+            if !dom.isEmpty && !seen.contains(dom) {
+                seen.insert(dom)
+                result.append(DirectDomainEntry(domain: dom, enabled: true, note: note))
             }
         }
         directDomains = result
@@ -954,15 +964,29 @@ final class KillSwitchStore: ObservableObject {
             outLines.append("")
         }
         for entry in entries {
-            outLines.append(entry.enabled ? entry.domain : "\(Self.pausedPrefix)\(entry.domain)")
+            let base = entry.enabled ? entry.domain : "\(Self.pausedPrefix)\(entry.domain)"
+            if let note = entry.note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+                outLines.append("\(base)  # \(note)")
+            } else {
+                outLines.append(base)
+            }
         }
         let text = outLines.joined(separator: "\n") + "\n"
         try text.write(to: url, atomically: true, encoding: .utf8)
     }
 
-    func addDirectDomain(_ rawInput: String) -> String? {
+    func addDirectDomain(_ rawInput: String, note explicitNote: String? = nil) -> String? {
         guard !isBusy else { return nil }
-        guard let domain = Self.normalizeDomain(rawInput) else {
+        var domainInput = rawInput
+        var resolvedNote = explicitNote?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if resolvedNote == nil, let hashRange = rawInput.range(of: " #") {
+            domainInput = String(rawInput[..<hashRange.lowerBound])
+            let comment = String(rawInput[hashRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !comment.isEmpty { resolvedNote = comment }
+        }
+        if let n = resolvedNote, n.isEmpty { resolvedNote = nil }
+
+        guard let domain = Self.normalizeDomain(domainInput) else {
             return L("Enter a valid domain (e.g. example.com)", "Введите корректный домен (например, sberbank.ru)")
         }
         if let idx = directDomains.firstIndex(where: { $0.domain == domain }) {
@@ -971,11 +995,14 @@ final class KillSwitchStore: ObservableObject {
             }
             var updated = directDomains
             updated[idx].enabled = true
+            if updated[idx].note == nil, let n = resolvedNote {
+                updated[idx].note = n
+            }
             applyDirectDomainsUpdate(updated)
             return nil
         }
         var updated = directDomains
-        updated.append(DirectDomainEntry(domain: domain, enabled: true))
+        updated.append(DirectDomainEntry(domain: domain, enabled: true, note: resolvedNote))
         applyDirectDomainsUpdate(updated)
         return nil
     }
@@ -1681,8 +1708,17 @@ struct DirectDomainsSheet: View {
     @State private var inputText: String = ""
     @State private var validationError: String? = nil
 
+    private var inputParts: (domainPart: String, note: String?) {
+        if let hashRange = inputText.range(of: " #") {
+            let d = String(inputText[..<hashRange.lowerBound])
+            let n = String(inputText[hashRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            return (d, n.isEmpty ? nil : n)
+        }
+        return (inputText, nil)
+    }
+
     private var parsedInput: String? {
-        KillSwitchStore.normalizeDomain(inputText)
+        KillSwitchStore.normalizeDomain(inputParts.domainPart)
     }
 
     private var suggestedRoot: String? {
@@ -1734,7 +1770,7 @@ struct DirectDomainsSheet: View {
 
                     HStack(spacing: 6) {
                         Button {
-                            submitSpecific(root)
+                            submitSpecific(root, note: inputParts.note)
                         } label: {
                             Text(L("\(root) (+ all subdomains)", "\(root) (+ все поддомены)"))
                                 .font(.caption)
@@ -1746,7 +1782,7 @@ struct DirectDomainsSheet: View {
                         .disabled(store.isBusy)
 
                         Button {
-                            submitSpecific(sub)
+                            submitSpecific(sub, note: inputParts.note)
                         } label: {
                             Text(L("Only \(sub)", "Только \(sub)"))
                                 .font(.caption)
@@ -1829,6 +1865,18 @@ struct DirectDomainsSheet: View {
                                     .strikethrough(!entry.enabled)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
+                                    .layoutPriority(1)
+                                if let note = entry.note, !note.isEmpty {
+                                    Text(note)
+                                        .font(.caption2)
+                                        .foregroundStyle(entry.enabled ? .secondary : .tertiary)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color.secondary.opacity(0.12), in: Capsule())
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                        .help(note)
+                                }
                                 Spacer()
                                 Button {
                                     store.removeDirectDomain(entry.domain)
@@ -1909,7 +1957,8 @@ struct DirectDomainsSheet: View {
                                     }
                                     Spacer()
                                     Button(L("Add", "Добавить")) {
-                                        submitSpecific(item.rootDomain)
+                                        let note = item.relatedDomain.map { "from \($0)" }
+                                        submitSpecific(item.rootDomain, note: note)
                                     }
                                     .buttonStyle(.bordered)
                                     .controlSize(.mini)
@@ -1956,12 +2005,12 @@ struct DirectDomainsSheet: View {
 
     private func submitDefault() {
         // When a subdomain is pasted (e.g. hd.kinopoisk.ru), Enter/Add defaults to root domain (+ all subdomains).
-        let target = suggestedRoot ?? inputText
-        submitSpecific(target)
+        let target = suggestedRoot ?? inputParts.domainPart
+        submitSpecific(target, note: inputParts.note)
     }
 
-    private func submitSpecific(_ value: String) {
-        validationError = store.addDirectDomain(value)
+    private func submitSpecific(_ value: String, note: String? = nil) {
+        validationError = store.addDirectDomain(value, note: note)
         if validationError == nil {
             inputText = ""
         }
