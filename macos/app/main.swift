@@ -642,53 +642,6 @@ struct ContentView: View {
     }
 }
 
-func makeAppIconImage(active: Bool?) -> NSImage {
-    let size = NSSize(width: 256, height: 256)
-    let img = NSImage(size: size)
-    img.lockFocus()
-    defer { img.unlockFocus() }
-
-    let rect = NSRect(x: 16, y: 16, width: 224, height: 224)
-    let path = NSBezierPath(roundedRect: rect, xRadius: 52, yRadius: 52)
-
-    let topColor: NSColor
-    let bottomColor: NSColor
-    if active == true {
-        topColor = NSColor(calibratedRed: 0.14, green: 0.78, blue: 0.42, alpha: 1.0)
-        bottomColor = NSColor(calibratedRed: 0.06, green: 0.54, blue: 0.30, alpha: 1.0)
-    } else if active == false {
-        topColor = NSColor(calibratedRed: 0.42, green: 0.45, blue: 0.50, alpha: 1.0)
-        bottomColor = NSColor(calibratedRed: 0.25, green: 0.28, blue: 0.33, alpha: 1.0)
-    } else {
-        topColor = NSColor(calibratedRed: 0.16, green: 0.52, blue: 0.94, alpha: 1.0)
-        bottomColor = NSColor(calibratedRed: 0.09, green: 0.33, blue: 0.72, alpha: 1.0)
-    }
-
-    NSGradient(starting: topColor, ending: bottomColor)?.draw(in: path, angle: -90)
-
-    let symbolName = (active == false) ? "shield.slash.fill" : "lock.shield.fill"
-    let cfg = NSImage.SymbolConfiguration(pointSize: 118, weight: .semibold)
-    if let sym = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
-        .withSymbolConfiguration(cfg) {
-        let tinted = NSImage(size: sym.size)
-        tinted.lockFocus()
-        NSColor.white.set()
-        let symRect = NSRect(origin: .zero, size: sym.size)
-        sym.draw(in: symRect)
-        symRect.fill(using: .sourceAtop)
-        tinted.unlockFocus()
-
-        let drawRect = NSRect(
-            x: (size.width - sym.size.width) / 2.0,
-            y: (size.height - sym.size.height) / 2.0,
-            width: sym.size.width,
-            height: sym.size.height
-        )
-        tinted.draw(in: drawRect)
-    }
-    return img
-}
-
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     let store = KillSwitchStore()
     var window: NSWindow?
@@ -782,11 +735,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private func syncChrome() {
         switch store.stateKind {
         case .on:
-            NSApp.applicationIconImage = makeAppIconImage(active: true)
+            NSApp.applicationIconImage = makeAppIconImage(state: .on)
         case .off:
-            NSApp.applicationIconImage = makeAppIconImage(active: false)
+            NSApp.applicationIconImage = makeAppIconImage(state: .off)
         default:
-            NSApp.applicationIconImage = makeAppIconImage(active: nil)
+            NSApp.applicationIconImage = makeAppIconImage(state: .setup)
         }
 
         if store.showMenubarIcon {

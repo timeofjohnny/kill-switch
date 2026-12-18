@@ -4,6 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MACOS_DIR_SRC="$(cd "${SCRIPT_DIR}/.." && pwd)"
 APP_SRC="${MACOS_DIR_SRC}/app/main.swift"
+ICON_SRC="${MACOS_DIR_SRC}/app/IconRenderer.swift"
 CLI_SRC="${MACOS_DIR_SRC}/cli/vpn-ks"
 INSTALLER_SRC="${SCRIPT_DIR}/install_privileged.sh"
 UNINSTALLER_SRC="${SCRIPT_DIR}/uninstall_privileged.sh"
@@ -25,11 +26,11 @@ fi
 echo "[..] Compiling ${APP_NAME}..."
 swiftc -O -swift-version 5 \
   -framework AppKit -framework SwiftUI \
-  "${APP_SRC}" \
+  "${ICON_SRC}" "${APP_SRC}" \
   -o "${TMP_BUILD}/VPNKillSwitch"
 
-echo "[..] Generating native Retina AppIcon.icns..."
-cat > "${TMP_BUILD}/gen_icon.swift" <<'SWIFT'
+echo "[..] Generating Liquid Glass Retina AppIcon.icns..."
+cat > "${TMP_BUILD}/main.swift" <<'SWIFT'
 import AppKit
 
 let outDir = CommandLine.arguments[1]
@@ -46,59 +47,10 @@ let sizes: [(Int, String)] = [
     (1024, "icon_512x512@2x.png"),
 ]
 
-func renderIcon(px: Int) -> Data? {
-    let rep = NSBitmapImageRep(
-        bitmapDataPlanes: nil,
-        pixelsWide: px,
-        pixelsHigh: px,
-        bitsPerSample: 8,
-        samplesPerPixel: 4,
-        hasAlpha: true,
-        isPlanar: false,
-        colorSpaceName: .deviceRGB,
-        bytesPerRow: 0,
-        bitsPerPixel: 0
-    )!
-    NSGraphicsContext.saveGraphicsState()
-    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-
-    let s = CGFloat(px)
-    let margin = s * 0.08
-    let rect = NSRect(x: margin, y: margin, width: s - margin * 2, height: s - margin * 2)
-    let radius = (s - margin * 2) * 0.225
-    let path = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
-
-    let topColor = NSColor(calibratedRed: 0.14, green: 0.78, blue: 0.42, alpha: 1.0)
-    let bottomColor = NSColor(calibratedRed: 0.06, green: 0.54, blue: 0.30, alpha: 1.0)
-    NSGradient(starting: topColor, ending: bottomColor)?.draw(in: path, angle: -90)
-
-    let symSize = s * 0.46
-    let cfg = NSImage.SymbolConfiguration(pointSize: symSize, weight: .semibold)
-    if let sym = NSImage(systemSymbolName: "lock.shield.fill", accessibilityDescription: nil)?
-        .withSymbolConfiguration(cfg) {
-        let tinted = NSImage(size: sym.size)
-        tinted.lockFocus()
-        NSColor.white.set()
-        let r = NSRect(origin: .zero, size: sym.size)
-        sym.draw(in: r)
-        r.fill(using: .sourceAtop)
-        tinted.unlockFocus()
-
-        let drawRect = NSRect(
-            x: (s - sym.size.width) / 2.0,
-            y: (s - sym.size.height) / 2.0,
-            width: sym.size.width,
-            height: sym.size.height
-        )
-        tinted.draw(in: drawRect)
-    }
-
-    NSGraphicsContext.restoreGraphicsState()
-    return rep.representation(using: .png, properties: [:])
-}
-
 for (px, name) in sizes {
-    if let data = renderIcon(px: px) {
+    let img = makeAppIconImage(state: .on, pixels: px)
+    if let rep = img.representations.first as? NSBitmapImageRep,
+       let data = rep.representation(using: .png, properties: [:]) {
         try data.write(to: URL(fileURLWithPath: "\(outDir)/\(name)"))
     }
 }
@@ -106,7 +58,8 @@ SWIFT
 
 ICONSET="${TMP_BUILD}/AppIcon.iconset"
 mkdir -p "${ICONSET}"
-swift "${TMP_BUILD}/gen_icon.swift" "${ICONSET}"
+swiftc -O -swift-version 5 -framework AppKit "${ICON_SRC}" "${TMP_BUILD}/main.swift" -o "${TMP_BUILD}/gen_icon"
+"${TMP_BUILD}/gen_icon" "${ICONSET}"
 iconutil -c icns "${ICONSET}" -o "${TMP_BUILD}/AppIcon.icns"
 
 echo "[..] Packaging standalone bundle: ${APP_BUNDLE}..."
