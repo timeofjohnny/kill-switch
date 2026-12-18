@@ -34,10 +34,11 @@ open "/Applications/VPN Kill Switch.app"
 
 1. Open **VPN Kill Switch** from `/Applications`, Spotlight, or Dock.
 2. Click **One-Click Setup (Admin Password)** inside the window and authenticate once with macOS password / Touch ID.
-   - This installs a root-owned helper at `/usr/local/libexec/vpn-ks` (`root:wheel`, `0755`), symlinks `/usr/local/bin/vpn-ks`, and writes a `visudo`-validated rule at `/etc/sudoers.d/kill-switch` allowing passwordless `on`, `off`, `status`, `status --json`, and `sync` **only** on that root-owned file.
-3. Toggle the Kill Switch on/off or sync server IPs in **1 click without a password**.
+   - This installs a root-owned helper at `/usr/local/libexec/vpn-ks` (`root:wheel`, `0755`), symlinks `/usr/local/bin/vpn-ks`, and writes a `visudo`-validated rule at `/etc/sudoers.d/kill-switch` allowing passwordless `on`, `off`, `status`, `status --json`, `sync`, `boot-enable`, and `boot-disable` **only** on that root-owned file.
+3. Toggle the Kill Switch on/off, enable **Enable on Mac Startup**, or sync server IPs in **1 click without a password**.
+   - **Enable on Mac Startup** installs a lightweight, zero-network `LaunchDaemon` (`/Library/LaunchDaemons/com.killswitch.vpn.boot.plist`, associated with `VPN Kill Switch.app` in macOS Login Items) that arms `pf` offline at early boot from cached `/etc/pf.anchors/` tables, self-heals `/etc/pf.conf` after macOS updates, and guards against boot races with Apple's `com.apple.pfctl`.
    - Works as a regular Dock/Spotlight window (ideal for notched MacBooks with limited menu bar space), with an optional **Menu Bar Icon** toggle right inside the window.
-   - Dynamic Dock icon reflects live status (green shield = LOCKED, gray shield = OFF).
+   - Dynamic Liquid Glass Dock icon reflects live status (emerald-cyan lock = LOCKED, gold-cyan `!` = Setup/Partial, dark slate slash = OFF) with **0.0% idle CPU** (pure kernel `kqueue` watcher, no background polling timer).
    - Quitting the UI (`Cmd+Q`) never changes the kernel `pf` state.
 
 ## CLI Usage
@@ -48,7 +49,9 @@ After setup, `vpn-ks` is available globally via `/usr/local/bin/vpn-ks`:
 vpn-ks sync             # discover VPN server IPs (no sudo needed)
 sudo vpn-ks on          # sync tables + enable kernel pf Kill Switch
 sudo vpn-ks off         # disable Kill Switch & restore normal access
-sudo vpn-ks status      # show active TUN, pf status, and server IP count
+sudo vpn-ks boot-enable # install LaunchDaemon to auto-enable Kill Switch at Mac startup
+sudo vpn-ks boot-disable# remove startup LaunchDaemon
+sudo vpn-ks status      # show active TUN, pf status, startup mode, and server IP count
 sudo vpn-ks status --json
 ```
 

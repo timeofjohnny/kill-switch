@@ -6,8 +6,11 @@ Commands:
   vpn-ks sync             — discover & resolve VPN server IPs and DIRECT domains into local cache (no sudo)
   sudo vpn-ks on          — sync IP tables, wire pf anchor, and ENABLE strict Kill Switch
   sudo vpn-ks off         — disable Kill Switch, clear anchor file, and release pf token
+  sudo vpn-ks boot        — fast offline boot activation from cached /etc/pf.anchors tables (used by LaunchDaemon)
+  sudo vpn-ks boot-enable — install LaunchDaemon so Kill Switch auto-enables on every Mac startup
+  sudo vpn-ks boot-disable— remove startup LaunchDaemon
   sudo vpn-ks status      — print active Mihomo TUN, kernel pf status, and table IP counts (--json supported)
-  sudo vpn-ks uninstall   — remove pf anchor, rules, and /etc/pf.conf lines cleanly
+  sudo vpn-ks uninstall   — remove pf anchor, startup LaunchDaemon, rules, and /etc/pf.conf lines cleanly
 
 How leak protection works:
   - Outbound IPv4 + IPv6 on physical interfaces (Wi-Fi / Ethernet / Tether) is blocked: block drop.
@@ -30,6 +33,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -54,6 +58,12 @@ PF_TOKEN_FILE = Path(f"/etc/pf.anchors/{ANCHOR_NAME}.token")
 PF_VPN_SERVERS_ETC = Path(f"/etc/pf.anchors/{ANCHOR_NAME}.vpn_servers.txt")
 PF_DIRECT_ETC = Path(f"/etc/pf.anchors/{ANCHOR_NAME}.direct_ips.txt")
 PF_CONF = Path("/etc/pf.conf")
+
+LAUNCHD_LABEL = "com.killswitch.vpn.boot"
+LAUNCHD_PLIST = Path(f"/Library/LaunchDaemons/{LAUNCHD_LABEL}.plist")
+BOOT_LOG = Path("/var/log/vpn-ks-boot.log")
+HELPER_BIN = "/usr/local/libexec/vpn-ks"
+APP_BUNDLE_ID = "com.killswitch.vpn.ui"
 
 TUN_CLIENTS = (
     ("172.19.0.1", "Clash Mi"),
@@ -403,14 +413,8 @@ def require_root(cmd: str) -> None:
         sys.exit(1)
 
 
-def cmd_on() -> int:
-    require_root("on")
-    vpn_ips, _ = do_sync()
-    if not vpn_ips:
-        print("[ERR] VPN server IP list is empty! Start Clash Mi / Clash Verge Rev once so providers download, then retry.", file=sys.stderr)
-        return 1
-    shutil.copy2(PF_VPN_SERVERS_LOCAL, PF_VPN_SERVERS_ETC)
-    shutil.copy2(PF_DIRECT_LOCAL, PF_DIRECT_ETC)
+def _arm_pf_anchor() -> int:
+    """Write anchor rules, ensure /etc/pf.conf wiring, load anchor, and acquire pf -E token."""
     write_anchor_rules()
     chk = subprocess.run(["pfctl", "-nf", str(ANCHOR_FILE)], capture_output=True, text=True)
     if chk.returncode != 0:
@@ -427,8 +431,107 @@ def cmd_on() -> int:
         print(f"[ERR] Failed to load pf anchor: {r.stderr}", file=sys.stderr)
         return r.returncode
     ensure_pf_enabled_token()
+    return 0
+
+
+def is_boot_enabled() -> bool:
+    if not LAUNCHD_PLIST.exists():
+        return False
+    r = subprocess.run(["launchctl", "print-disabled", "system"], capture_output=True, text=True)
+    if r.returncode == 0 and f'"{LAUNCHD_LABEL}" => disabled' in r.stdout:
+        return False
+    return True
+
+
+def cmd_on() -> int:
+    require_root("on")
+    vpn_ips, _ = do_sync()
+    if not vpn_ips:
+        print("[ERR] VPN server IP list is empty! Start Clash Mi / Clash Verge Rev once so providers download, then retry.", file=sys.stderr)
+        return 1
+    shutil.copy2(PF_VPN_SERVERS_LOCAL, PF_VPN_SERVERS_ETC)
+    shutil.copy2(PF_DIRECT_LOCAL, PF_DIRECT_ETC)
+    rc = _arm_pf_anchor()
+    if rc != 0:
+        return rc
     utun = find_mihomo_utun()
     print(f"[ON] Kill Switch LOCKED (anchor: {ANCHOR_NAME}, VPN IPs: {len(vpn_ips)}, TUN: {utun or 'inactive'})")
+    return 0
+
+
+def cmd_boot() -> int:
+    """Fast, 100% offline boot activation invoked by LaunchDaemon (no DNS/network dependency)."""
+    require_root("boot")
+    if not PF_VPN_SERVERS_ETC.exists():
+        print(f"[ERR] Cached server table {PF_VPN_SERVERS_ETC} not found; skipping boot lockdown to avoid lockout.", file=sys.stderr)
+        return 1
+    n_vpn = len([l for l in PF_VPN_SERVERS_ETC.read_text(encoding="utf-8", errors="ignore").splitlines() if l.strip()])
+    if n_vpn == 0:
+        print(f"[ERR] Cached server table {PF_VPN_SERVERS_ETC} is empty; skipping boot lockdown.", file=sys.stderr)
+        return 1
+    if not PF_DIRECT_ETC.exists():
+        PF_DIRECT_ETC.write_text("", encoding="utf-8")
+
+    # Apply immediately, then re-verify after 2s in case Apple's com.apple.pfctl raced during early boot
+    rc = _arm_pf_anchor()
+    if rc != 0:
+        return rc
+    time.sleep(2.0)
+    r_anchor = subprocess.run(["pfctl", "-a", ANCHOR_NAME, "-s", "rules"], capture_output=True, text=True)
+    if not (pf_is_enabled() and main_ruleset_has_anchor() and "block drop out quick" in r_anchor.stdout):
+        rc = _arm_pf_anchor()
+        if rc != 0:
+            return rc
+    print(f"[BOOT] Kill Switch LOCKED at startup (anchor: {ANCHOR_NAME}, cached VPN IPs: {n_vpn})")
+    return 0
+
+
+def cmd_boot_enable() -> int:
+    require_root("boot-enable")
+    # Ensure cached root tables exist so early offline boot has valid server IPs
+    if not PF_VPN_SERVERS_ETC.exists() or not PF_VPN_SERVERS_ETC.read_text(encoding="utf-8", errors="ignore").strip():
+        vpn_ips, _ = do_sync()
+        if not vpn_ips:
+            print("[ERR] Cannot enable startup Kill Switch without resolved VPN server IPs. Run sync or Enable first.", file=sys.stderr)
+            return 1
+        shutil.copy2(PF_VPN_SERVERS_LOCAL, PF_VPN_SERVERS_ETC)
+        shutil.copy2(PF_DIRECT_LOCAL, PF_DIRECT_ETC)
+    if not PF_DIRECT_ETC.exists():
+        PF_DIRECT_ETC.write_text("", encoding="utf-8")
+
+    exe = HELPER_BIN if os.path.isfile(HELPER_BIN) else os.path.abspath(sys.argv[0])
+    plist_data = {
+        "Label": LAUNCHD_LABEL,
+        "AssociatedBundleIdentifiers": [APP_BUNDLE_ID],
+        "ProgramArguments": [exe, "boot"],
+        "RunAtLoad": True,
+        "LaunchOnlyOnce": True,
+        "StandardOutPath": str(BOOT_LOG),
+        "StandardErrorPath": str(BOOT_LOG),
+    }
+    tmp_plist = Path(f"/tmp/{LAUNCHD_LABEL}.plist.tmp")
+    with open(tmp_plist, "wb") as f:
+        plistlib.dump(plist_data, f)
+    lint = subprocess.run(["plutil", "-lint", str(tmp_plist)], capture_output=True, text=True)
+    if lint.returncode != 0:
+        tmp_plist.unlink(missing_ok=True)
+        print(f"[ERR] Invalid LaunchDaemon plist: {lint.stderr}", file=sys.stderr)
+        return lint.returncode
+    shutil.move(str(tmp_plist), str(LAUNCHD_PLIST))
+    os.chown(LAUNCHD_PLIST, 0, 0)
+    os.chmod(LAUNCHD_PLIST, 0o644)
+    # Mark enabled in launchd without triggering RunAtLoad immediately right now
+    subprocess.run(["launchctl", "enable", f"system/{LAUNCHD_LABEL}"], capture_output=True)
+    print(f"[OK] Startup LaunchDaemon enabled: {LAUNCHD_PLIST}")
+    return 0
+
+
+def cmd_boot_disable() -> int:
+    require_root("boot-disable")
+    subprocess.run(["launchctl", "bootout", f"system/{LAUNCHD_LABEL}"], capture_output=True)
+    if LAUNCHD_PLIST.exists():
+        LAUNCHD_PLIST.unlink()
+    print(f"[OK] Startup LaunchDaemon disabled and removed: {LAUNCHD_PLIST}")
     return 0
 
 
@@ -444,6 +547,7 @@ def cmd_off() -> int:
 
 def cmd_status(as_json: bool = False) -> int:
     utun = find_mihomo_utun()
+    boot_on = is_boot_enabled()
     cached_vpn = 0
     if PF_VPN_SERVERS_LOCAL.exists():
         cached_vpn = len([l for l in PF_VPN_SERVERS_LOCAL.read_text(encoding="utf-8", errors="ignore").splitlines() if l.strip()])
@@ -455,6 +559,7 @@ def cmd_status(as_json: bool = False) -> int:
                 "pf_enabled": False,
                 "anchor_wired": False,
                 "anchor_rules": False,
+                "boot_enabled": boot_on,
                 "tun": utun,
                 "vpn_ips": 0,
                 "cached_vpn_ips": cached_vpn,
@@ -463,6 +568,7 @@ def cmd_status(as_json: bool = False) -> int:
             }, ensure_ascii=False))
             return 0
         print(f"Mihomo TUN: {utun or 'inactive'}")
+        print(f"Enable on startup: {'ON' if boot_on else 'OFF'}")
         print("pf status: run with sudo (sudo vpn-ks status) to inspect active kernel rules.")
         if cached_vpn:
             print(f"Local VPN IP cache: {cached_vpn}")
@@ -492,6 +598,7 @@ def cmd_status(as_json: bool = False) -> int:
             "pf_enabled": enabled,
             "anchor_wired": wired,
             "anchor_rules": has_block,
+            "boot_enabled": boot_on,
             "tun": utun,
             "vpn_ips": n_vpn,
             "cached_vpn_ips": cached_vpn,
@@ -501,15 +608,17 @@ def cmd_status(as_json: bool = False) -> int:
         return 0
     print(f"Mihomo TUN: {utun or 'inactive'}")
     print(f"Kill Switch: {state_label}")
+    print(f"Enable on startup: {'ON' if boot_on else 'OFF'}")
     print(f"<vpn_servers>: {n_vpn} | <vpn_direct>: {n_dir}")
     return 0
 
 
 def cmd_uninstall() -> int:
     require_root("uninstall")
+    cmd_boot_disable()
     subprocess.run(["pfctl", "-a", ANCHOR_NAME, "-F", "all"], capture_output=True)
     release_pf_enabled_token()
-    for f in (ANCHOR_FILE, PF_TOKEN_FILE, PF_VPN_SERVERS_ETC, PF_DIRECT_ETC):
+    for f in (ANCHOR_FILE, PF_TOKEN_FILE, PF_VPN_SERVERS_ETC, PF_DIRECT_ETC, BOOT_LOG):
         if f.exists():
             f.unlink()
     if PF_CONF.exists():
@@ -522,7 +631,8 @@ def cmd_uninstall() -> int:
 
 
 def main() -> int:
-    if len(sys.argv) < 2 or sys.argv[1] not in ("sync", "on", "off", "status", "uninstall"):
+    valid_cmds = ("sync", "on", "off", "boot", "boot-enable", "boot-disable", "status", "uninstall")
+    if len(sys.argv) < 2 or sys.argv[1] not in valid_cmds:
         print(__doc__)
         return 1
     cmd = sys.argv[1]
@@ -533,6 +643,12 @@ def main() -> int:
         return cmd_on()
     if cmd == "off":
         return cmd_off()
+    if cmd == "boot":
+        return cmd_boot()
+    if cmd == "boot-enable":
+        return cmd_boot_enable()
+    if cmd == "boot-disable":
+        return cmd_boot_disable()
     if cmd == "status":
         return cmd_status(as_json=("--json" in sys.argv[2:]))
     if cmd == "uninstall":

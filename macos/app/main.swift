@@ -15,6 +15,7 @@ struct KSStatus: Decodable {
     let pf_enabled: Bool
     let anchor_wired: Bool
     let anchor_rules: Bool
+    let boot_enabled: Bool?
     let tun: String
     let vpn_ips: Int
     let cached_vpn_ips: Int
@@ -42,6 +43,7 @@ final class KillSwitchStore: ObservableObject {
 
     @Published var stateKind: KSStateKind = .loading
     @Published var status: KSStatus?
+    @Published var bootEnabled: Bool = false
     @Published var isBusy: Bool = false
     @Published var busyLabel: String = ""
     @Published var lastUpdated: String = "—"
@@ -203,6 +205,7 @@ final class KillSwitchStore: ObservableObject {
                 return
             }
             self.status = parsed
+            self.bootEnabled = parsed.boot_enabled ?? false
             switch parsed.state {
             case "on":
                 self.stateKind = .on
@@ -271,7 +274,40 @@ final class KillSwitchStore: ObservableObject {
         }
     }
 
-    func runPrivilegedSetup() {
+    func setBootEnabled(_ enable: Bool) {
+        guard !isBusy else { return }
+        let cmd = enable ? "boot-enable" : "boot-disable"
+        // If helper predates boot-enable support, upgrade helper cleanly in 1 click then apply toggle
+        if status?.boot_enabled == nil {
+            runPrivilegedSetup(thenRun: [cmd])
+            return
+        }
+        isBusy = true
+        busyLabel = enable
+            ? L("Enabling startup Kill Switch…", "Включаю автозапуск Kill Switch…")
+            : L("Disabling startup Kill Switch…", "Выключаю автозапуск Kill Switch…")
+        errorMessage = nil
+        onStateChange?()
+
+        runHelper([cmd]) { [weak self] res in
+            guard let self = self else { return }
+            self.isBusy = false
+            self.busyLabel = ""
+            if res.exitCode != 0 {
+                if res.stderr.contains("password is required") || res.stderr.contains("helper_missing") {
+                    self.runPrivilegedSetup(thenRun: [cmd])
+                    return
+                }
+                let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.errorMessage = msg.isEmpty
+                    ? L("Startup toggle failed (exit \(res.exitCode))", "Ошибка настройки автозапуска (код \(res.exitCode))")
+                    : msg
+            }
+            self.refresh(silent: true)
+        }
+    }
+
+    func runPrivilegedSetup(thenRun followUpArgs: [String]? = nil) {
         guard !isBusy else { return }
         isBusy = true
         busyLabel = L("Requesting macOS privileges…", "Запрашиваю права macOS…")
@@ -307,13 +343,32 @@ final class KillSwitchStore: ObservableObject {
                 DispatchQueue.main.async {
                     self.isBusy = false
                     self.busyLabel = ""
-                    if proc.terminationStatus != 0 && !errStr.contains("-128") && !errStr.lowercased().contains("canceled") {
-                        let msg = errStr.trimmingCharacters(in: .whitespacesAndNewlines)
-                        self.errorMessage = msg.isEmpty
-                            ? L("Setup failed (exit \(proc.terminationStatus))", "Не удалось выполнить настройку (код \(proc.terminationStatus))")
-                            : msg
+                    if proc.terminationStatus != 0 {
+                        if !errStr.contains("-128") && !errStr.lowercased().contains("canceled") {
+                            let msg = errStr.trimmingCharacters(in: .whitespacesAndNewlines)
+                            self.errorMessage = msg.isEmpty
+                                ? L("Setup failed (exit \(proc.terminationStatus))", "Не удалось выполнить настройку (код \(proc.terminationStatus))")
+                                : msg
+                        }
+                        self.refresh(silent: true)
+                        return
                     }
-                    self.refresh(silent: true)
+                    if let next = followUpArgs {
+                        self.isBusy = true
+                        self.busyLabel = L("Applying setting…", "Применяю настройку…")
+                        self.runHelper(next) { [weak self] r2 in
+                            guard let self = self else { return }
+                            self.isBusy = false
+                            self.busyLabel = ""
+                            if r2.exitCode != 0 {
+                                let msg = r2.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                                self.errorMessage = msg.isEmpty ? L("Failed (exit \(r2.exitCode))", "Ошибка (код \(r2.exitCode))") : msg
+                            }
+                            self.refresh(silent: true)
+                        }
+                    } else {
+                        self.refresh(silent: true)
+                    }
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -394,11 +449,32 @@ struct ContentView: View {
 
             Divider()
 
-            HStack {
-                Toggle(L("Show Menu Bar Icon", "Иконка в строке меню (menubar)"), isOn: $store.showMenubarIcon)
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .font(.subheadline)
+            VStack(spacing: 10) {
+                if store.stateKind != .needsSetup {
+                    HStack {
+                        Text(L("Enable on Mac Startup", "Включать при загрузке Mac"))
+                            .font(.subheadline)
+                        Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { store.bootEnabled },
+                            set: { newVal in store.setBootEnabled(newVal) }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .disabled(store.isBusy)
+                    }
+                }
+
+                HStack {
+                    Text(L("Show Menu Bar Icon", "Иконка в строке меню (menubar)"))
+                        .font(.subheadline)
+                    Spacer()
+                    Toggle("", isOn: $store.showMenubarIcon)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                }
             }
         }
         .padding(18)

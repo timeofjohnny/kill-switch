@@ -10,9 +10,13 @@ if [[ -x /usr/local/libexec/vpn-ks ]]; then
   /usr/local/libexec/vpn-ks uninstall || true
 fi
 
-rm -f /usr/local/libexec/vpn-ks \
+launchctl bootout system/com.killswitch.vpn.boot >/dev/null 2>&1 || true
+
+rm -f /Library/LaunchDaemons/com.killswitch.vpn.boot.plist \
+      /var/log/vpn-ks-boot.log \
+      /usr/local/libexec/vpn-ks \
       /usr/local/bin/vpn-ks \
       /etc/sudoers.d/kill-switch \
       /etc/sudoers.d/vpnhub-ks
 
-echo "[OK] VPN Kill Switch helper, sudoers rule, and pf anchor removed."
+echo "[OK] VPN Kill Switch helper, startup daemon, sudoers rule, and pf anchor removed."
