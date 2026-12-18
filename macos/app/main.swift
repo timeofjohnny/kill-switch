@@ -36,6 +36,14 @@ struct DirectDomainEntry: Identifiable, Equatable {
     let domain: String
     var enabled: Bool
     var note: String? = nil
+
+    /// Extracts parent domain if note follows `"from <domain>"`.
+    var parentDomain: String? {
+        guard let n = note?.trimmingCharacters(in: .whitespacesAndNewlines),
+              n.lowercased().hasPrefix("from ") else { return nil }
+        let p = String(n.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return p.isEmpty ? nil : p
+    }
 }
 
 struct DirectSuggestion: Identifiable, Equatable, Codable {
@@ -1007,13 +1015,41 @@ final class KillSwitchStore: ObservableObject {
         return nil
     }
 
-    func setDirectDomainEnabled(_ domain: String, enabled: Bool) {
+    func setDirectDomainEnabled(_ domain: String, enabled: Bool, includeChildren: Bool = false) {
         guard !isBusy else { return }
-        guard let idx = directDomains.firstIndex(where: { $0.domain == domain }),
-              directDomains[idx].enabled != enabled else { return }
+        guard let idx = directDomains.firstIndex(where: { $0.domain == domain }) else { return }
         var updated = directDomains
-        updated[idx].enabled = enabled
+        var changed = false
+        if updated[idx].enabled != enabled {
+            updated[idx].enabled = enabled
+            changed = true
+        }
+        if includeChildren {
+            let domainSet = Set(updated.map { $0.domain })
+            for i in updated.indices where updated[i].domain != domain {
+                if Self.resolvedRootParent(for: updated[i], in: updated, domainSet: domainSet) == domain {
+                    if updated[i].enabled != enabled {
+                        updated[i].enabled = enabled
+                        changed = true
+                    }
+                }
+            }
+        }
+        guard changed else { return }
         applyDirectDomainsUpdate(updated)
+    }
+
+    static func resolvedRootParent(for entry: DirectDomainEntry, in all: [DirectDomainEntry], domainSet: Set<String>) -> String? {
+        var cur = entry
+        var visited: Set<String> = [entry.domain]
+        var root: String? = nil
+        while let p = cur.parentDomain, domainSet.contains(p), !visited.contains(p) {
+            visited.insert(p)
+            root = p
+            guard let next = all.first(where: { $0.domain == p }) else { break }
+            cur = next
+        }
+        return root
     }
 
     func removeDirectDomain(_ domain: String) {
@@ -1707,6 +1743,28 @@ struct DirectDomainsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var inputText: String = ""
     @State private var validationError: String? = nil
+    @State private var expandedParents: Set<String> = []
+
+    private struct DomainGroup: Identifiable {
+        var id: String { entry.domain }
+        let entry: DirectDomainEntry
+        let children: [DirectDomainEntry]
+    }
+
+    private var groupedDomains: [DomainGroup] {
+        let all = store.directDomains
+        let domainSet = Set(all.map { $0.domain })
+        var childrenMap: [String: [DirectDomainEntry]] = [:]
+        var topLevel: [DirectDomainEntry] = []
+        for entry in all {
+            if let root = KillSwitchStore.resolvedRootParent(for: entry, in: all, domainSet: domainSet) {
+                childrenMap[root, default: []].append(entry)
+            } else {
+                topLevel.append(entry)
+            }
+        }
+        return topLevel.map { DomainGroup(entry: $0, children: childrenMap[$0.domain] ?? []) }
+    }
 
     private var inputParts: (domainPart: String, note: String?) {
         if let hashRange = inputText.range(of: " #") {
@@ -1847,12 +1905,23 @@ struct DirectDomainsSheet: View {
                 .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
             } else {
                 ScrollView {
+                    let groups = groupedDomains
                     LazyVStack(spacing: 0) {
-                        ForEach(store.directDomains) { entry in
+                        ForEach(groups) { group in
+                            let entry = group.entry
+                            let children = group.children
+                            let isExpanded = expandedParents.contains(entry.domain)
+
                             HStack(spacing: 8) {
                                 Toggle("", isOn: Binding(
                                     get: { entry.enabled },
-                                    set: { val in store.setDirectDomainEnabled(entry.domain, enabled: val) }
+                                    set: { val in
+                                        store.setDirectDomainEnabled(
+                                            entry.domain,
+                                            enabled: val,
+                                            includeChildren: !children.isEmpty
+                                        )
+                                    }
                                 ))
                                 .labelsHidden()
                                 .toggleStyle(.switch)
@@ -1866,7 +1935,39 @@ struct DirectDomainsSheet: View {
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                                     .layoutPriority(1)
-                                if let note = entry.note, !note.isEmpty {
+
+                                if !children.isEmpty {
+                                    let activeChildren = children.filter { $0.enabled }.count
+                                    let badgeText = activeChildren == children.count
+                                        ? "+\(children.count)"
+                                        : "+\(activeChildren)/\(children.count)"
+                                    Button {
+                                        withAnimation(.easeInOut(duration: 0.16)) {
+                                            if isExpanded {
+                                                expandedParents.remove(entry.domain)
+                                            } else {
+                                                expandedParents.insert(entry.domain)
+                                            }
+                                        }
+                                    } label: {
+                                        HStack(spacing: 3) {
+                                            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                                                .font(.system(size: 8, weight: .semibold))
+                                            Text(badgeText)
+                                                .font(.caption2)
+                                                .fontWeight(.medium)
+                                        }
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.secondary.opacity(0.14), in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help(L(
+                                        isExpanded ? "Hide related domains" : "Show \(children.count) related domain(s)",
+                                        isExpanded ? "Скрыть доп. домены" : "Показать доп. домены (\(children.count))"
+                                    ))
+                                } else if let note = entry.note, !note.isEmpty {
                                     Text(note)
                                         .font(.caption2)
                                         .foregroundStyle(entry.enabled ? .secondary : .tertiary)
@@ -1877,6 +1978,7 @@ struct DirectDomainsSheet: View {
                                         .truncationMode(.tail)
                                         .help(note)
                                 }
+
                                 Spacer()
                                 Button {
                                     store.removeDirectDomain(entry.domain)
@@ -1891,7 +1993,51 @@ struct DirectDomainsSheet: View {
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 7)
-                            if entry.id != store.directDomains.last?.id {
+
+                            if isExpanded && !children.isEmpty {
+                                VStack(spacing: 0) {
+                                    ForEach(children) { child in
+                                        Divider().padding(.leading, 28)
+                                        HStack(spacing: 7) {
+                                            Image(systemName: "arrow.turn.down.right")
+                                                .font(.system(size: 9))
+                                                .foregroundStyle(.tertiary)
+                                            Toggle("", isOn: Binding(
+                                                get: { child.enabled },
+                                                set: { val in store.setDirectDomainEnabled(child.domain, enabled: val) }
+                                            ))
+                                            .labelsHidden()
+                                            .toggleStyle(.switch)
+                                            .controlSize(.mini)
+                                            .disabled(store.isBusy)
+
+                                            Text(child.domain)
+                                                .font(.system(.caption, design: .monospaced))
+                                                .foregroundStyle(child.enabled ? .secondary : .tertiary)
+                                                .strikethrough(!child.enabled)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                            Spacer()
+                                            Button {
+                                                store.removeDirectDomain(child.domain)
+                                            } label: {
+                                                Image(systemName: "trash")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.tertiary)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .help(L("Remove \(child.domain)", "Удалить \(child.domain)"))
+                                            .disabled(store.isBusy)
+                                        }
+                                        .padding(.leading, 22)
+                                        .padding(.trailing, 10)
+                                        .padding(.vertical, 5)
+                                    }
+                                }
+                                .background(Color.secondary.opacity(0.05))
+                            }
+
+                            if group.id != groups.last?.id {
                                 Divider().padding(.leading, 10)
                             }
                         }
@@ -1958,6 +2104,9 @@ struct DirectDomainsSheet: View {
                                     Spacer()
                                     Button(L("Add", "Добавить")) {
                                         let note = item.relatedDomain.map { "from \($0)" }
+                                        if let rel = item.relatedDomain {
+                                            expandedParents.insert(rel)
+                                        }
                                         submitSpecific(item.rootDomain, note: note)
                                     }
                                     .buttonStyle(.bordered)
