@@ -85,8 +85,13 @@ func drawKillSwitchIcon(in ctx: CGContext, size s: CGFloat, state: AppIconVisual
         }
     }
 
-    // 3. Gradient-filled Apple SF Symbol shield (lock.shield.fill / shield.slash.fill)
-    let symName = isOff ? "shield.slash.fill" : "lock.shield.fill"
+    // 3. Gradient-filled Apple SF Symbol shield (lock.shield.fill / exclamationmark.shield.fill / shield.slash.fill)
+    let symName: String
+    switch state {
+    case .on: symName = "lock.shield.fill"
+    case .setup: symName = "exclamationmark.shield.fill"
+    case .off: symName = "shield.slash.fill"
+    }
     let ptSize = s * 0.48
     let cfg = NSImage.SymbolConfiguration(pointSize: ptSize, weight: .semibold)
     if let sym = NSImage(systemSymbolName: symName, accessibilityDescription: nil)?.withSymbolConfiguration(cfg) {
