@@ -353,7 +353,7 @@ final class KillSwitchStore: ObservableObject {
     ]
 
     /// Global shared CDNs & big tech domains that must NEVER be suggested for DIRECT bypass (privacy guard).
-    private static let neverSuggestRoots: Set<String> = [
+    static let neverSuggestRoots: Set<String> = [
         "cloudflare.com", "cloudflare.net", "googleapis.com", "gstatic.com", "google.com",
         "googletagmanager.com", "google-analytics.com", "doubleclick.net", "googlesyndication.com",
         "cloudfront.net", "amazonaws.com", "akamaized.net", "akamaihd.net", "akamai.net",
@@ -408,7 +408,7 @@ final class KillSwitchStore: ObservableObject {
         suggestions = []
     }
 
-    private static func friendlyBrowserName(from procChunk: String) -> String? {
+    static func friendlyBrowserName(from procChunk: String) -> String? {
         let lower = procChunk.lowercased()
         let map: [(String, String)] = [
             ("chrome", "Chrome"),
@@ -437,7 +437,7 @@ final class KillSwitchStore: ObservableObject {
         return df
     }()
 
-    private static func parseLogTimestamp(_ line: String) -> (seconds: Int, hhmm: String, epoch: TimeInterval?)? {
+    static func parseLogTimestamp(_ line: String) -> (seconds: Int, hhmm: String, epoch: TimeInterval?)? {
         // Format: "+0300 2026-12-18 16:43:37 warning ..."
         var epoch: TimeInterval? = nil
         if let dm = line.range(of: #"\b\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\b"#, options: .regularExpression) {
@@ -452,7 +452,7 @@ final class KillSwitchStore: ObservableObject {
         return (parts[0] * 3600 + parts[1] * 60 + parts[2], String(format: "%02d:%02d", parts[0], parts[1]), epoch)
     }
 
-    private static func extractDialIP(from line: String) -> String? {
+    static func extractDialIP(from line: String) -> String? {
         guard let r = line.range(of: #"dial (?:tcp|udp)\s+(\d{1,3}(?:\.\d{1,3}){3}):\d+"#, options: .regularExpression) else {
             return nil
         }
@@ -463,7 +463,7 @@ final class KillSwitchStore: ObservableObject {
         return String(sub[ipRange])
     }
 
-    private static func ipv4Prefix24(_ ip: String) -> String? {
+    static func ipv4Prefix24(_ ip: String) -> String? {
         let parts = ip.split(separator: ".")
         guard parts.count == 4 else { return nil }
         return "\(parts[0]).\(parts[1]).\(parts[2])"
@@ -674,7 +674,7 @@ final class KillSwitchStore: ObservableObject {
         suggestions = Array(sortedAll.prefix(8))
     }
 
-    private static func extractTimedOutBrowserHostAndApp(from line: String) -> (host: String, browser: String)? {
+    static func extractTimedOutBrowserHostAndApp(from line: String) -> (host: String, browser: String)? {
         guard line.contains("(match Match/)"),
               !line.contains("dial DIRECT"),
               !line.contains("dns resolve failed") else {
@@ -948,7 +948,7 @@ final class KillSwitchStore: ObservableObject {
         return active == total ? "\(active)" : "\(active)/\(total)"
     }
 
-    private static func splitDomainAndNote(_ raw: String) -> (domain: String, note: String?) {
+    static func splitDomainAndNote(_ raw: String) -> (domain: String, note: String?) {
         let parts = raw.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
         let domain = parts.first.map(String.init)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2643,7 +2643,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 }
 
+#if TESTING
+AppLogicTests.runAll()
+#else
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
 app.run()
+#endif

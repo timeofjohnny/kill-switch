@@ -225,6 +225,40 @@ class TestPfAnchorAndScripts(unittest.TestCase):
         for subcmd in ("on", "off", "status", "status --json", "sync", "direct-sync", "boot-enable", "boot-disable", "dns-enable", "dns-disable"):
             self.assertIn(f"${{DST_HELPER}} {subcmd}", nopasswd_lines[0])
 
+    def test_clean_clashmi_dns_bridge_policy_preserves_other_entries(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sc = tmp / "service_core_setting.json"
+            sc.write_text(
+                '{"dns":{"direct-nameserver-follow-policy":true,"nameserver-policy":{"+.example.com":["127.0.0.1:10535"],"rule-set:my-direct":["127.0.0.1:10535"],"custom.lan":["192.168.1.1"]}}}\n',
+                encoding="utf-8",
+            )
+            orig_mi = vpn_ks.CLASH_MI_DIR
+            try:
+                vpn_ks.CLASH_MI_DIR = tmp
+                vpn_ks._clean_clashmi_dns_bridge_policy()
+            finally:
+                vpn_ks.CLASH_MI_DIR = orig_mi
+
+            import json
+            out = json.loads(sc.read_text(encoding="utf-8"))
+            self.assertEqual(out["dns"]["nameserver-policy"], {"custom.lan": ["192.168.1.1"]})
+            self.assertTrue(out["dns"]["direct-nameserver-follow-policy"])
+
+            # When only 10535 entries exist, policy becomes None and follow-policy becomes False
+            sc.write_text(
+                '{"dns":{"direct-nameserver-follow-policy":true,"nameserver-policy":{"rule-set:my-direct":["127.0.0.1:10535"]}}}\n',
+                encoding="utf-8",
+            )
+            try:
+                vpn_ks.CLASH_MI_DIR = tmp
+                vpn_ks._clean_clashmi_dns_bridge_policy()
+            finally:
+                vpn_ks.CLASH_MI_DIR = orig_mi
+            out2 = json.loads(sc.read_text(encoding="utf-8"))
+            self.assertIsNone(out2["dns"]["nameserver-policy"])
+            self.assertFalse(out2["dns"]["direct-nameserver-follow-policy"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

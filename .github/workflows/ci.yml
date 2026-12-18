@@ -6,7 +6,20 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  unit-tests-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run vpn-ks Python unit & shell script tests
+        run: python3 tests/test_vpn_ks.py
+
   macos-tests:
     runs-on: macos-latest
     steps:
@@ -15,7 +28,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Run build, unit, and DNS bridge tests
+      - name: Run Swift app tests, CLI tests, and DNS bridge tests
         run: |
           chmod +x tests/run_tests.sh
           ./tests/run_tests.sh
