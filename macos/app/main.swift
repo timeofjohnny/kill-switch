@@ -55,7 +55,9 @@ final class KillSwitchStore: ObservableObject {
     }
 
     var onStateChange: (() -> Void)?
-    private var timer: Timer?
+    private var anchorWatchSource: DispatchSourceFileSystemObject?
+    private var anchorWatchFD: Int32 = -1
+    private var debounceWork: DispatchWorkItem?
 
     init() {
         if UserDefaults.standard.object(forKey: Self.menubarPrefKey) == nil {
@@ -88,18 +90,48 @@ final class KillSwitchStore: ObservableObject {
         "sudo '\(bundledInstallerPath)' '\(NSUserName())' '\(bundledCliPath)'"
     }
 
-    func startPolling() {
+    func startObserving() {
         refresh()
-        timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
-            guard let self = self, !self.isBusy else { return }
-            self.refresh(silent: true)
-        }
+        startAnchorDirWatcher()
     }
 
-    func stopPolling() {
-        timer?.invalidate()
-        timer = nil
+    func stopObserving() {
+        debounceWork?.cancel()
+        anchorWatchSource?.cancel()
+        anchorWatchSource = nil
+    }
+
+    /// Zero-CPU kernel kqueue watcher on /etc/pf.anchors so CLI changes (sudo vpn-ks on/off)
+    /// update the Dock & menu bar icon immediately without any background polling timer.
+    private func startAnchorDirWatcher() {
+        anchorWatchSource?.cancel()
+        anchorWatchSource = nil
+        let fd = open("/etc/pf.anchors", O_EVTONLY)
+        guard fd >= 0 else { return }
+        anchorWatchFD = fd
+        let src = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .rename, .delete, .attrib],
+            queue: DispatchQueue.main
+        )
+        src.setEventHandler { [weak self] in
+            guard let self = self, !self.isBusy else { return }
+            self.debounceWork?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                guard let self = self, !self.isBusy else { return }
+                self.refresh(silent: true)
+            }
+            self.debounceWork = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: item)
+        }
+        src.setCancelHandler { [weak self] in
+            if let fd = self?.anchorWatchFD, fd >= 0 {
+                close(fd)
+                self?.anchorWatchFD = -1
+            }
+        }
+        src.resume()
+        anchorWatchSource = src
     }
 
     private func runHelper(_ args: [String], completion: @escaping (CommandResult) -> Void) {
@@ -441,11 +473,27 @@ struct ContentView: View {
                 dotColor: store.stateKind == .on ? .green : (store.stateKind == .partial ? .orange : .gray)
             )
             Divider()
-            infoRow(
-                label: L("Updated", "Обновлено"),
-                value: store.lastUpdated,
-                dotColor: nil
-            )
+            HStack {
+                Text(L("Updated", "Обновлено"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                HStack(spacing: 6) {
+                    Text(store.lastUpdated)
+                        .font(.caption.monospacedDigit())
+                        .fontWeight(.medium)
+                    Button {
+                        store.refresh()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(L("Refresh status now", "Обновить статус сейчас"))
+                    .disabled(store.isBusy)
+                }
+            }
         }
         .padding(12)
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
@@ -477,30 +525,18 @@ struct ContentView: View {
     }
 
     private var secondaryActionsRow: some View {
-        HStack(spacing: 8) {
-            Button {
-                store.syncServers()
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "arrow.triangle.2.circlepath")
-                    Text(L("Sync Server IPs", "Обновить IP (Sync)"))
-                }
-                .frame(maxWidth: .infinity)
+        Button {
+            store.syncServers()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                Text(L("Sync Server IPs", "Обновить IP (Sync)"))
             }
-            .buttonStyle(.bordered)
-            .controlSize(.regular)
-            .disabled(store.isBusy)
-
-            Button {
-                store.refresh()
-            } label: {
-                Image(systemName: "arrow.clockwise")
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.regular)
-            .help(L("Refresh status", "Обновить статус"))
-            .disabled(store.isBusy)
+            .frame(maxWidth: .infinity)
         }
+        .buttonStyle(.bordered)
+        .controlSize(.regular)
+        .disabled(store.isBusy)
     }
 
     private var setupCard: some View {
@@ -653,7 +689,7 @@ func makeAppIconImage(active: Bool?) -> NSImage {
     return img
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     let store = KillSwitchStore()
     var window: NSWindow?
     var statusItem: NSStatusItem?
@@ -680,8 +716,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         syncChrome()
-        store.startPolling()
+        store.startObserving()
         showWindow()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        store.stopObserving()
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        if !store.isBusy {
+            store.refresh(silent: true)
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -819,6 +865,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         quitItem.target = self
         menu.addItem(quitItem)
 
+        menu.delegate = self
         item.menu = menu
     }
 }
