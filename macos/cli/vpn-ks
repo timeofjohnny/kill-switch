@@ -1,0 +1,544 @@
+#!/usr/bin/env python3
+"""
+vpn-ks — kernel-level macOS pf Kill Switch for Clash Mi, Clash Verge Rev, and Mihomo.
+
+Commands:
+  vpn-ks sync             — discover & resolve VPN server IPs and DIRECT domains into local cache (no sudo)
+  sudo vpn-ks on          — sync IP tables, wire pf anchor, and ENABLE strict Kill Switch
+  sudo vpn-ks off         — disable Kill Switch, clear anchor file, and release pf token
+  sudo vpn-ks status      — print active Mihomo TUN, kernel pf status, and table IP counts (--json supported)
+  sudo vpn-ks uninstall   — remove pf anchor, rules, and /etc/pf.conf lines cleanly
+
+How leak protection works:
+  - Outbound IPv4 + IPv6 on physical interfaces (Wi-Fi / Ethernet / Tether) is blocked: block drop.
+  - Allowed strictly:
+      1. Loopback (lo0) and active Mihomo TUN (172.19.0.1 Clash Mi / 198.18.0.1 Clash Verge Rev)
+      2. Explicit DNS leak block to RFC1918 routers (port 53) outside TUN
+      3. LAN, DHCP (67:68), and Tailscale private mesh (100.64.0.0/10, fd7a:115c:a1e0::/48)
+      4. Encrypted DoH (TCP 443 to 1.1.1.1 / 9.9.9.9) for resolving domain-based VPN servers
+      5. Traffic strictly to resolved VPN server IPs (<vpn_servers>) and DIRECT domains (<vpn_direct>)
+  - On crash, Disconnect, or Cmd+Q: internet drops hard with zero IPv4/IPv6/DNS leaks.
+"""
+
+import concurrent.futures
+import ipaddress
+import json
+import os
+import plistlib
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import List, Set, Tuple
+
+HOME = Path(os.path.expanduser(f"~{os.environ.get('SUDO_USER', '')}")) if os.environ.get("SUDO_USER") else Path.home()
+APP_SUPPORT_DIR = HOME / "Library" / "Application Support" / "vpn-ks"
+CUSTOM_DIRECT_FILE = APP_SUPPORT_DIR / "direct-domains.txt"
+
+# Standard macOS client directories (auto-detected if present)
+CLASH_MI_DIR = HOME / "Library" / "Group Containers" / "group.com.nebula.clashmi"
+VERGE_DATA_DIR = HOME / "Library" / "Application Support" / "io.github.clash-verge-rev.clash-verge-rev"
+ADGUARD_PLIST = HOME / "Library" / "Preferences" / "com.adguard.mac.vpn.plist"
+OPTIONAL_HUB_DIR = HOME / "vpn-hub"
+
+PF_VPN_SERVERS_LOCAL = APP_SUPPORT_DIR / "pf_vpn_servers.txt"
+PF_DIRECT_LOCAL = APP_SUPPORT_DIR / "pf_direct_ips.txt"
+
+ANCHOR_NAME = "com.killswitch.vpn"
+ANCHOR_FILE = Path(f"/etc/pf.anchors/{ANCHOR_NAME}")
+PF_TOKEN_FILE = Path(f"/etc/pf.anchors/{ANCHOR_NAME}.token")
+PF_VPN_SERVERS_ETC = Path(f"/etc/pf.anchors/{ANCHOR_NAME}.vpn_servers.txt")
+PF_DIRECT_ETC = Path(f"/etc/pf.anchors/{ANCHOR_NAME}.direct_ips.txt")
+PF_CONF = Path("/etc/pf.conf")
+
+TUN_CLIENTS = (
+    ("172.19.0.1", "Clash Mi"),
+    ("198.18.0.1", "Clash Verge Rev"),
+)
+TUN_IP4S = tuple(ip for ip, _ in TUN_CLIENTS)
+FAKE_IP_NETS = (
+    ipaddress.ip_network("198.18.0.0/15"),
+    ipaddress.ip_network("172.19.0.0/16"),
+)
+
+
+def is_fake_ip(ip_obj: ipaddress.IPv4Address) -> bool:
+    return any(ip_obj in net for net in FAKE_IP_NETS)
+
+
+def extract_servers_from_yaml_text(text: str) -> Set[str]:
+    """Extract 'server: ...' hostnames/IPs from Mihomo YAML or proxy-provider cache."""
+    hosts: Set[str] = set()
+    for m in re.finditer(r'(?:^|[,{\s])server\s*:\s*["\']?([A-Za-z0-9._:\-\[\]]+)["\']?', text, re.MULTILINE):
+        h = m.group(1).strip("[]")
+        if h and h not in ("127.0.0.1", "localhost", "::1"):
+            hosts.add(h)
+    return hosts
+
+
+def extract_adguard_endpoints() -> Set[str]:
+    """Extract cached AdGuard VPN endpoint hostnames/IPs from macOS preferences if present."""
+    hosts: Set[str] = set()
+    if not ADGUARD_PLIST.exists():
+        return hosts
+    try:
+        with open(ADGUARD_PLIST, "rb") as f:
+            d = plistlib.load(f)
+        raw = d.get("app-cached-locations")
+        if isinstance(raw, bytes):
+            locs = json.loads(raw.decode("utf-8", errors="ignore"))
+            for loc in locs:
+                for ep in loc.get("endpoints", []):
+                    for field in ("ipv4_address", "domain_name"):
+                        val = ep.get(field)
+                        if val:
+                            hosts.add(str(val).strip())
+    except Exception:
+        pass
+    return hosts
+
+
+def doh_resolve_ipv4(host: str) -> Set[str]:
+    """Resolve real IPv4 via Cloudflare DoH (works even while Clash fake-ip is active)."""
+    ips: Set[str] = set()
+    try:
+        url = f"https://1.1.1.1/dns-query?name={urllib.parse.quote(host)}&type=A"
+        req = urllib.request.Request(url, headers={"Accept": "application/dns-json"})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=4) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        for ans in data.get("Answer") or []:
+            if ans.get("type") == 1 and ans.get("data"):
+                ip_obj = ipaddress.ip_address(ans["data"])
+                if ip_obj.version == 4 and not is_fake_ip(ip_obj) and not ip_obj.is_loopback:
+                    ips.add(str(ip_obj))
+    except Exception:
+        pass
+    return ips
+
+
+def _resolve_one_host(h: str) -> Tuple[Set[str], bool]:
+    try:
+        ip_obj = ipaddress.ip_address(h)
+        if ip_obj.version == 4 and not ip_obj.is_loopback and not is_fake_ip(ip_obj):
+            return {str(ip_obj)}, True
+        return set(), True
+    except ValueError:
+        pass
+    out: Set[str] = set()
+    try:
+        infos = socket.getaddrinfo(h, None, socket.AF_INET, socket.SOCK_STREAM)
+        for info in infos:
+            addr = info[4][0]
+            ip_obj = ipaddress.ip_address(addr)
+            if not is_fake_ip(ip_obj) and not ip_obj.is_loopback:
+                out.add(addr)
+    except Exception:
+        pass
+    if out:
+        return out, True
+    doh_ips = doh_resolve_ipv4(h)
+    return doh_ips, bool(doh_ips)
+
+
+def resolve_hosts_to_ipv4(hosts: Set[str]) -> Tuple[Set[str], int]:
+    """Resolve hostnames/IPs to real IPv4 addresses in parallel (DoH fallback when fake-ip is active)."""
+    ips: Set[str] = set()
+    failed = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+        for res_ips, ok in ex.map(_resolve_one_host, sorted(hosts)):
+            if ok:
+                ips |= res_ips
+            else:
+                failed += 1
+    return ips, failed
+
+
+def extract_direct_domains_from_rules_text(text: str) -> Set[str]:
+    """Extract DOMAIN / DOMAIN-SUFFIX targets routed to DIRECT from Clash rules/profiles."""
+    doms: Set[str] = set()
+    for m in re.finditer(r'(?:DOMAIN-SUFFIX|DOMAIN)\s*,\s*([A-Za-z0-9.-]+\.[A-Za-z]{2,})\s*,\s*DIRECT', text, re.IGNORECASE):
+        d = m.group(1).strip().lower()
+        if d:
+            doms.add(d)
+    return doms
+
+
+def _chown_if_sudo(path: Path) -> None:
+    if os.geteuid() == 0 and os.environ.get("SUDO_UID") and os.environ.get("SUDO_GID"):
+        try:
+            os.chown(path, int(os.environ["SUDO_UID"]), int(os.environ["SUDO_GID"]))
+        except OSError:
+            pass
+
+
+def do_sync() -> Tuple[Set[str], Set[str]]:
+    APP_SUPPORT_DIR.mkdir(parents=True, exist_ok=True)
+    _chown_if_sudo(APP_SUPPORT_DIR)
+
+    vpn_hosts: Set[str] = set()
+    uid = os.environ.get("SUDO_UID") or str(os.getuid())
+
+    # 1. Standard Clash Mi, Clash Verge Rev, Mihomo, and optional ~/vpn-hub files/dirs
+    yaml_files: List[Path] = [
+        CLASH_MI_DIR / "service_core_runtime_profile.yaml",
+        OPTIONAL_HUB_DIR / "master.yaml",
+        OPTIONAL_HUB_DIR / "master-clashmi.yaml",
+    ]
+    for yf in yaml_files:
+        if yf.exists():
+            try:
+                vpn_hosts |= extract_servers_from_yaml_text(yf.read_text(encoding="utf-8", errors="ignore"))
+            except Exception:
+                pass
+
+    provider_dirs: List[Path] = [
+        CLASH_MI_DIR / "providers",
+        CLASH_MI_DIR / "profiles",
+        VERGE_DATA_DIR / "providers",
+        VERGE_DATA_DIR / "profiles",
+        Path(f"/Library/Application Support/clash-verge-service/users/{uid}/runtime/providers"),
+        HOME / ".config" / "mihomo",
+        HOME / ".config" / "clash",
+        OPTIONAL_HUB_DIR / "providers",
+        OPTIONAL_HUB_DIR / ".generated" / "mihomo-validate" / "providers",
+    ]
+
+    extra_env = os.environ.get("VPN_KS_EXTRA_DIRS", "").strip()
+    if extra_env:
+        for entry in extra_env.split(":"):
+            if entry.strip():
+                provider_dirs.append(Path(entry.strip()).expanduser())
+
+    for pdir in provider_dirs:
+        if pdir.exists():
+            for ext in ("*.yaml", "*.yml"):
+                for f in pdir.rglob(ext):
+                    try:
+                        vpn_hosts |= extract_servers_from_yaml_text(f.read_text(encoding="utf-8", errors="ignore"))
+                    except Exception:
+                        pass
+
+    # 2. Subscription hosts (so Clash clients can refresh subscriptions while locked)
+    subs_json = OPTIONAL_HUB_DIR / "sources" / "subscriptions.json"
+    if subs_json.exists():
+        try:
+            sdata = json.loads(subs_json.read_text(encoding="utf-8"))
+            for s in sdata.get("subscriptions", []):
+                m = re.match(r"^https?://([^/:]+)", s.get("url", ""))
+                if m:
+                    vpn_hosts.add(m.group(1))
+        except Exception:
+            pass
+
+    # Also pick up remote subscription URLs referenced inside Clash Mi / Verge profiles
+    for pdir in (CLASH_MI_DIR / "profiles", VERGE_DATA_DIR / "profiles"):
+        if pdir.exists():
+            for f in pdir.glob("*.yaml"):
+                try:
+                    txt = f.read_text(encoding="utf-8", errors="ignore")
+                    for m in re.finditer(r'^\s*url\s*:\s*["\']?https?://([^/:\'"\s]+)', txt, re.MULTILINE):
+                        h = m.group(1).strip()
+                        if h and h not in ("www.gstatic.com", "cp.cloudflare.com", "1.1.1.1", "9.9.9.9"):
+                            vpn_hosts.add(h)
+                except Exception:
+                    pass
+
+    # 3. Optional AdGuard VPN macOS endpoints (if installed)
+    vpn_hosts |= extract_adguard_endpoints()
+
+    # 4. DIRECT domains (custom list + optional vpn-hub merged list + Clash profile DIRECT rules)
+    direct_hosts: Set[str] = set()
+    for dfile in (CUSTOM_DIRECT_FILE, OPTIONAL_HUB_DIR / ".generated" / "direct-domains-merged.txt"):
+        if dfile.exists():
+            for line in dfile.read_text(encoding="utf-8", errors="ignore").splitlines():
+                h = line.strip()
+                if h and not h.startswith("#"):
+                    direct_hosts.add(h)
+                    direct_hosts.add(f"www.{h}")
+
+    for profiles_dir in (VERGE_DATA_DIR / "profiles", CLASH_MI_DIR / "profiles"):
+        if profiles_dir.exists():
+            for f in profiles_dir.glob("*.yaml"):
+                try:
+                    for d in extract_direct_domains_from_rules_text(f.read_text(encoding="utf-8", errors="ignore")):
+                        direct_hosts.add(d)
+                        direct_hosts.add(f"www.{d}")
+                except Exception:
+                    pass
+
+    print(f"[..] Resolving VPN servers ({len(vpn_hosts)} hosts)...")
+    vpn_ips, vpn_fail = resolve_hosts_to_ipv4(vpn_hosts)
+    print(f"[OK] Resolved {len(vpn_ips)} IPv4 VPN servers (unresolved: {vpn_fail})")
+
+    direct_ips: Set[str] = set()
+    if direct_hosts:
+        print(f"[..] Resolving DIRECT domains ({len(direct_hosts)} hosts)...")
+        direct_ips, dir_fail = resolve_hosts_to_ipv4(direct_hosts)
+        print(f"[OK] Resolved {len(direct_ips)} IPv4 DIRECT domains (unresolved: {dir_fail})")
+
+    PF_VPN_SERVERS_LOCAL.write_text("\n".join(sorted(vpn_ips)) + ("\n" if vpn_ips else ""), encoding="utf-8")
+    PF_DIRECT_LOCAL.write_text("\n".join(sorted(direct_ips)) + ("\n" if direct_ips else ""), encoding="utf-8")
+    _chown_if_sudo(PF_VPN_SERVERS_LOCAL)
+    _chown_if_sudo(PF_DIRECT_LOCAL)
+
+    # If root and pf anchor dir exists, hot-reload live pf tables atomically
+    if os.geteuid() == 0 and PF_VPN_SERVERS_ETC.parent.exists():
+        shutil.copy2(PF_VPN_SERVERS_LOCAL, PF_VPN_SERVERS_ETC)
+        shutil.copy2(PF_DIRECT_LOCAL, PF_DIRECT_ETC)
+        subprocess.run(["pfctl", "-a", ANCHOR_NAME, "-t", "vpn_servers", "-T", "replace", "-f", str(PF_VPN_SERVERS_ETC)], capture_output=True)
+        subprocess.run(["pfctl", "-a", ANCHOR_NAME, "-t", "vpn_direct", "-T", "replace", "-f", str(PF_DIRECT_ETC)], capture_output=True)
+
+    return vpn_ips, direct_ips
+
+
+def find_mihomo_utun() -> str:
+    res = subprocess.run(["ifconfig"], capture_output=True, text=True)
+    cur_if = ""
+    found = []
+    for line in res.stdout.splitlines():
+        if not line.startswith("\t") and ":" in line:
+            cur_if = line.split(":", 1)[0]
+        elif cur_if.startswith("utun"):
+            for tun_ip, label in TUN_CLIENTS:
+                if f"inet {tun_ip} " in line:
+                    found.append(f"{cur_if} ({label}, {tun_ip})")
+    return ", ".join(found)
+
+
+def ensure_pf_conf_anchor() -> None:
+    content = PF_CONF.read_text(encoding="utf-8")
+    anchor_line = f'anchor "{ANCHOR_NAME}"'
+    load_line = f'load anchor "{ANCHOR_NAME}" from "{ANCHOR_FILE}"'
+    if anchor_line in content and load_line in content:
+        return
+    backup = Path("/etc/pf.conf.killswitch.bak")
+    if not backup.exists():
+        shutil.copy2(PF_CONF, backup)
+        print(f"[OK] Backed up /etc/pf.conf to {backup}")
+    new_content = content.rstrip() + f"\n\n# VPN Kill Switch\n{anchor_line}\n{load_line}\n"
+    PF_CONF.write_text(new_content, encoding="utf-8")
+    print(f"[OK] Added anchor {ANCHOR_NAME} to /etc/pf.conf")
+
+
+def main_ruleset_has_anchor() -> bool:
+    r = subprocess.run(["pfctl", "-s", "rules"], capture_output=True, text=True)
+    return f'anchor "{ANCHOR_NAME}"' in r.stdout
+
+
+def pf_is_enabled() -> bool:
+    r = subprocess.run(["pfctl", "-s", "info"], capture_output=True, text=True)
+    return "Status: Enabled" in r.stdout
+
+
+def ensure_pf_enabled_token() -> None:
+    if PF_TOKEN_FILE.exists():
+        tok = PF_TOKEN_FILE.read_text(encoding="utf-8").strip()
+        if tok:
+            refs = subprocess.run(["pfctl", "-s", "References"], capture_output=True, text=True)
+            if tok in refs.stdout and pf_is_enabled():
+                return
+    r = subprocess.run(["pfctl", "-E"], capture_output=True, text=True)
+    combined = (r.stdout or "") + "\n" + (r.stderr or "")
+    m = re.search(r"Token\s*:\s*(\d+)", combined)
+    if m:
+        PF_TOKEN_FILE.write_text(m.group(1) + "\n", encoding="utf-8")
+
+
+def release_pf_enabled_token() -> None:
+    if not PF_TOKEN_FILE.exists():
+        return
+    tok = PF_TOKEN_FILE.read_text(encoding="utf-8").strip()
+    if tok:
+        subprocess.run(["pfctl", "-X", tok], capture_output=True)
+    try:
+        PF_TOKEN_FILE.unlink()
+    except OSError:
+        pass
+
+
+def write_anchor_rules() -> None:
+    tun_set = ", ".join(TUN_IP4S)
+    rules = f"""# VPN Kill Switch — generated by vpn-ks
+table <vpn_servers> persist file "{PF_VPN_SERVERS_ETC}"
+table <vpn_direct> persist file "{PF_DIRECT_ETC}"
+
+# 1. Loopback and traffic inside active Mihomo TUN (Clash Mi: 172.19.0.1, Clash Verge Rev: 198.18.0.1)
+#    These addresses disappear immediately when the VPN stops or crashes.
+pass quick on lo0 all
+pass out quick inet from {{ {tun_set} }} to any keep state
+pass in quick inet from any to {{ {tun_set} }} keep state
+
+# 2. Block DNS leaks to local ISP routers outside TUN
+block drop out quick inet proto {{ tcp, udp }} from any to {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 }} port 53
+
+# 3. Local LAN, DHCP, and private Tailscale mesh
+pass out quick inet proto udp from any port 68 to any port 67
+pass in quick inet proto udp from any port 67 to any port 68
+pass quick inet from any to {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 100.64.0.0/10 }}
+pass quick inet6 from fe80::/10 to fe80::/10
+pass quick inet6 from fd7a:115c:a1e0::/48 to fd7a:115c:a1e0::/48
+
+# 4. Encrypted DoH resolvers for Mihomo to resolve domain-based VPN servers on reconnect
+pass out quick inet proto tcp from any to {{ 1.1.1.1, 9.9.9.9 }} port 443 keep state
+
+# 5. Outbound on physical interfaces strictly to VPN server IPs and DIRECT domains
+pass out quick inet proto {{ tcp, udp }} from any to <vpn_servers> keep state
+pass out quick inet proto {{ tcp, udp }} from any to <vpn_direct> keep state
+
+# 6. Block everything else (IPv4 + IPv6)
+block drop out quick inet all
+block drop out quick inet6 all
+"""
+    ANCHOR_FILE.write_text(rules, encoding="utf-8")
+
+
+def require_root(cmd: str) -> None:
+    if os.geteuid() != 0:
+        print(f"[ERR] Command '{cmd}' requires root privileges: sudo {sys.argv[0]} {cmd}", file=sys.stderr)
+        sys.exit(1)
+
+
+def cmd_on() -> int:
+    require_root("on")
+    vpn_ips, _ = do_sync()
+    if not vpn_ips:
+        print("[ERR] VPN server IP list is empty! Start Clash Mi / Clash Verge Rev once so providers download, then retry.", file=sys.stderr)
+        return 1
+    shutil.copy2(PF_VPN_SERVERS_LOCAL, PF_VPN_SERVERS_ETC)
+    shutil.copy2(PF_DIRECT_LOCAL, PF_DIRECT_ETC)
+    write_anchor_rules()
+    chk = subprocess.run(["pfctl", "-nf", str(ANCHOR_FILE)], capture_output=True, text=True)
+    if chk.returncode != 0:
+        print(f"[ERR] pf rule syntax error: {chk.stderr}", file=sys.stderr)
+        return chk.returncode
+    ensure_pf_conf_anchor()
+    if not main_ruleset_has_anchor():
+        r_main = subprocess.run(["pfctl", "-f", str(PF_CONF)], capture_output=True, text=True)
+        if r_main.returncode != 0:
+            print(f"[ERR] Failed to load {PF_CONF}: {r_main.stderr}", file=sys.stderr)
+            return r_main.returncode
+    r = subprocess.run(["pfctl", "-a", ANCHOR_NAME, "-f", str(ANCHOR_FILE)], capture_output=True, text=True)
+    if r.returncode != 0:
+        print(f"[ERR] Failed to load pf anchor: {r.stderr}", file=sys.stderr)
+        return r.returncode
+    ensure_pf_enabled_token()
+    utun = find_mihomo_utun()
+    print(f"[ON] Kill Switch LOCKED (anchor: {ANCHOR_NAME}, VPN IPs: {len(vpn_ips)}, TUN: {utun or 'inactive'})")
+    return 0
+
+
+def cmd_off() -> int:
+    require_root("off")
+    subprocess.run(["pfctl", "-a", ANCHOR_NAME, "-F", "all"], capture_output=True)
+    if ANCHOR_FILE.exists():
+        ANCHOR_FILE.write_text("# VPN Kill Switch — OFF (disabled by vpn-ks off)\n", encoding="utf-8")
+    release_pf_enabled_token()
+    print(f"[OFF] Kill Switch DISABLED (anchor {ANCHOR_NAME} flushed, normal network restored).")
+    return 0
+
+
+def cmd_status(as_json: bool = False) -> int:
+    utun = find_mihomo_utun()
+    cached_vpn = 0
+    if PF_VPN_SERVERS_LOCAL.exists():
+        cached_vpn = len([l for l in PF_VPN_SERVERS_LOCAL.read_text(encoding="utf-8", errors="ignore").splitlines() if l.strip()])
+    if os.geteuid() != 0:
+        if as_json:
+            print(json.dumps({
+                "state": "unknown",
+                "active": False,
+                "pf_enabled": False,
+                "anchor_wired": False,
+                "anchor_rules": False,
+                "tun": utun,
+                "vpn_ips": 0,
+                "cached_vpn_ips": cached_vpn,
+                "direct_ips": 0,
+                "needs_root": True,
+            }, ensure_ascii=False))
+            return 0
+        print(f"Mihomo TUN: {utun or 'inactive'}")
+        print("pf status: run with sudo (sudo vpn-ks status) to inspect active kernel rules.")
+        if cached_vpn:
+            print(f"Local VPN IP cache: {cached_vpn}")
+        return 0
+    enabled = pf_is_enabled()
+    wired = main_ruleset_has_anchor()
+    r = subprocess.run(["pfctl", "-a", ANCHOR_NAME, "-s", "rules"], capture_output=True, text=True)
+    has_block = "block drop out quick" in r.stdout
+    active = enabled and wired and has_block
+    t_vpn = subprocess.run(["pfctl", "-a", ANCHOR_NAME, "-t", "vpn_servers", "-T", "show"], capture_output=True, text=True)
+    t_dir = subprocess.run(["pfctl", "-a", ANCHOR_NAME, "-t", "vpn_direct", "-T", "show"], capture_output=True, text=True)
+    n_vpn = len([l for l in t_vpn.stdout.splitlines() if l.strip()])
+    n_dir = len([l for l in t_dir.stdout.splitlines() if l.strip()])
+    if active:
+        state_key = "on"
+        state_label = "LOCKED (ON)"
+    elif has_block:
+        state_key = "partial"
+        state_label = f"PARTIAL (pf_enabled={enabled}, anchor_in_main={wired}, anchor_rules={has_block})"
+    else:
+        state_key = "off"
+        state_label = "OFF"
+    if as_json:
+        print(json.dumps({
+            "state": state_key,
+            "active": active,
+            "pf_enabled": enabled,
+            "anchor_wired": wired,
+            "anchor_rules": has_block,
+            "tun": utun,
+            "vpn_ips": n_vpn,
+            "cached_vpn_ips": cached_vpn,
+            "direct_ips": n_dir,
+            "needs_root": False,
+        }, ensure_ascii=False))
+        return 0
+    print(f"Mihomo TUN: {utun or 'inactive'}")
+    print(f"Kill Switch: {state_label}")
+    print(f"<vpn_servers>: {n_vpn} | <vpn_direct>: {n_dir}")
+    return 0
+
+
+def cmd_uninstall() -> int:
+    require_root("uninstall")
+    subprocess.run(["pfctl", "-a", ANCHOR_NAME, "-F", "all"], capture_output=True)
+    release_pf_enabled_token()
+    for f in (ANCHOR_FILE, PF_TOKEN_FILE, PF_VPN_SERVERS_ETC, PF_DIRECT_ETC):
+        if f.exists():
+            f.unlink()
+    if PF_CONF.exists():
+        lines = PF_CONF.read_text(encoding="utf-8").splitlines()
+        cleaned = [l for l in lines if ANCHOR_NAME not in l and "# VPN Kill Switch" not in l]
+        PF_CONF.write_text("\n".join(cleaned).rstrip() + "\n", encoding="utf-8")
+        subprocess.run(["pfctl", "-f", str(PF_CONF)], capture_output=True)
+    print("[OK] Kill Switch completely removed from pf.")
+    return 0
+
+
+def main() -> int:
+    if len(sys.argv) < 2 or sys.argv[1] not in ("sync", "on", "off", "status", "uninstall"):
+        print(__doc__)
+        return 1
+    cmd = sys.argv[1]
+    if cmd == "sync":
+        do_sync()
+        return 0
+    if cmd == "on":
+        return cmd_on()
+    if cmd == "off":
+        return cmd_off()
+    if cmd == "status":
+        return cmd_status(as_json=("--json" in sys.argv[2:]))
+    if cmd == "uninstall":
+        return cmd_uninstall()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

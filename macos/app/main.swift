@@ -1,0 +1,829 @@
+import AppKit
+import SwiftUI
+
+private let isRussianUI: Bool = {
+    Locale.preferredLanguages.first?.hasPrefix("ru") == true
+}()
+
+private func L(_ en: String, _ ru: String) -> String {
+    isRussianUI ? ru : en
+}
+
+struct KSStatus: Decodable {
+    let state: String
+    let active: Bool
+    let pf_enabled: Bool
+    let anchor_wired: Bool
+    let anchor_rules: Bool
+    let tun: String
+    let vpn_ips: Int
+    let cached_vpn_ips: Int
+    let direct_ips: Int
+    let needs_root: Bool
+}
+
+enum KSStateKind {
+    case on
+    case off
+    case partial
+    case needsSetup
+    case loading
+}
+
+struct CommandResult {
+    let exitCode: Int32
+    let stdout: String
+    let stderr: String
+}
+
+final class KillSwitchStore: ObservableObject {
+    static let privilegedHelperPath = "/usr/local/libexec/vpn-ks"
+    static let menubarPrefKey = "showMenubarIcon"
+
+    @Published var stateKind: KSStateKind = .loading
+    @Published var status: KSStatus?
+    @Published var isBusy: Bool = false
+    @Published var busyLabel: String = ""
+    @Published var lastUpdated: String = "—"
+    @Published var errorMessage: String?
+    @Published var copiedSetupCmd: Bool = false
+    @Published var showMenubarIcon: Bool {
+        didSet {
+            UserDefaults.standard.set(showMenubarIcon, forKey: Self.menubarPrefKey)
+            onStateChange?()
+        }
+    }
+
+    var onStateChange: (() -> Void)?
+    private var timer: Timer?
+
+    init() {
+        if UserDefaults.standard.object(forKey: Self.menubarPrefKey) == nil {
+            UserDefaults.standard.set(true, forKey: Self.menubarPrefKey)
+        }
+        self.showMenubarIcon = UserDefaults.standard.bool(forKey: Self.menubarPrefKey)
+    }
+
+    var bundledInstallerPath: String {
+        if let res = Bundle.main.resourcePath {
+            let p = "\(res)/install_privileged.sh"
+            if FileManager.default.isExecutableFile(atPath: p) {
+                return p
+            }
+        }
+        return "/Applications/VPN Kill Switch.app/Contents/Resources/install_privileged.sh"
+    }
+
+    var bundledCliPath: String {
+        if let res = Bundle.main.resourcePath {
+            let p = "\(res)/vpn-ks"
+            if FileManager.default.fileExists(atPath: p) {
+                return p
+            }
+        }
+        return "/Applications/VPN Kill Switch.app/Contents/Resources/vpn-ks"
+    }
+
+    var terminalSetupCommand: String {
+        "sudo '\(bundledInstallerPath)' '\(NSUserName())' '\(bundledCliPath)'"
+    }
+
+    func startPolling() {
+        refresh()
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+            guard let self = self, !self.isBusy else { return }
+            self.refresh(silent: true)
+        }
+    }
+
+    func stopPolling() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    private func runHelper(_ args: [String], completion: @escaping (CommandResult) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let helper = Self.privilegedHelperPath
+            guard FileManager.default.isExecutableFile(atPath: helper) else {
+                DispatchQueue.main.async {
+                    completion(CommandResult(exitCode: 127, stdout: "", stderr: "helper_missing"))
+                }
+                return
+            }
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+            proc.arguments = ["-n", helper] + args
+
+            var env = ProcessInfo.processInfo.environment
+            for k in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"] {
+                env.removeValue(forKey: k)
+            }
+            proc.environment = env
+
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            proc.standardOutput = outPipe
+            proc.standardError = errPipe
+
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+                let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                let outStr = String(data: outData, encoding: .utf8) ?? ""
+                let errStr = String(data: errData, encoding: .utf8) ?? ""
+                DispatchQueue.main.async {
+                    completion(CommandResult(exitCode: proc.terminationStatus, stdout: outStr, stderr: errStr))
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    completion(CommandResult(exitCode: 1, stdout: "", stderr: error.localizedDescription))
+                }
+            }
+        }
+    }
+
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
+    func refresh(silent: Bool = false) {
+        if !silent {
+            errorMessage = nil
+        }
+        runHelper(["status", "--json"]) { [weak self] res in
+            guard let self = self else { return }
+            if res.exitCode != 0 {
+                self.stateKind = .needsSetup
+                self.status = nil
+                self.lastUpdated = Self.timeFormatter.string(from: Date())
+                self.onStateChange?()
+                return
+            }
+            guard let data = res.stdout.data(using: .utf8),
+                  let parsed = try? JSONDecoder().decode(KSStatus.self, from: data) else {
+                self.errorMessage = L("Failed to parse vpn-ks status", "Не удалось прочитать статус vpn-ks")
+                self.onStateChange?()
+                return
+            }
+            self.status = parsed
+            switch parsed.state {
+            case "on":
+                self.stateKind = .on
+            case "off":
+                self.stateKind = .off
+            case "partial":
+                self.stateKind = .partial
+            default:
+                self.stateKind = .needsSetup
+            }
+            self.lastUpdated = Self.timeFormatter.string(from: Date())
+            self.onStateChange?()
+        }
+    }
+
+    func toggleKillSwitch() {
+        guard !isBusy else { return }
+        let turnOn = (stateKind != .on)
+        isBusy = true
+        busyLabel = turnOn
+            ? L("Enabling Kill Switch…", "Включаю Kill Switch…")
+            : L("Disabling Kill Switch…", "Выключаю Kill Switch…")
+        errorMessage = nil
+        onStateChange?()
+
+        runHelper([turnOn ? "on" : "off"]) { [weak self] res in
+            guard let self = self else { return }
+            self.isBusy = false
+            self.busyLabel = ""
+            if res.exitCode != 0 {
+                if res.stderr.contains("password is required") || res.stderr.contains("helper_missing") {
+                    self.stateKind = .needsSetup
+                } else {
+                    let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                    self.errorMessage = msg.isEmpty
+                        ? L("Command failed (exit \(res.exitCode))", "Ошибка выполнения команды (код \(res.exitCode))")
+                        : msg
+                }
+            }
+            self.refresh(silent: true)
+        }
+    }
+
+    func syncServers() {
+        guard !isBusy else { return }
+        isBusy = true
+        busyLabel = L("Syncing VPN server IPs…", "Синхронизация IP серверов…")
+        errorMessage = nil
+        onStateChange?()
+
+        runHelper(["sync"]) { [weak self] res in
+            guard let self = self else { return }
+            self.isBusy = false
+            self.busyLabel = ""
+            if res.exitCode != 0 {
+                if res.stderr.contains("password is required") || res.stderr.contains("helper_missing") {
+                    self.stateKind = .needsSetup
+                } else {
+                    let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                    self.errorMessage = msg.isEmpty
+                        ? L("Sync failed (exit \(res.exitCode))", "Ошибка синхронизации (код \(res.exitCode))")
+                        : msg
+                }
+            }
+            self.refresh(silent: true)
+        }
+    }
+
+    func runPrivilegedSetup() {
+        guard !isBusy else { return }
+        isBusy = true
+        busyLabel = L("Requesting macOS privileges…", "Запрашиваю права macOS…")
+        errorMessage = nil
+        onStateChange?()
+
+        let user = NSUserName()
+        let installer = bundledInstallerPath
+        let cli = bundledCliPath
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            func shQuote(_ s: String) -> String {
+                "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+            }
+            let shellCmd = "\(shQuote(installer)) \(shQuote(user)) \(shQuote(cli))"
+            let escapedForAS = shellCmd
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            let appleScript = "do shell script \"\(escapedForAS)\" with administrator privileges"
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            proc.arguments = ["-e", appleScript]
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            proc.standardOutput = outPipe
+            proc.standardError = errPipe
+
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+                let errStr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                DispatchQueue.main.async {
+                    self.isBusy = false
+                    self.busyLabel = ""
+                    if proc.terminationStatus != 0 && !errStr.contains("-128") && !errStr.lowercased().contains("canceled") {
+                        let msg = errStr.trimmingCharacters(in: .whitespacesAndNewlines)
+                        self.errorMessage = msg.isEmpty
+                            ? L("Setup failed (exit \(proc.terminationStatus))", "Не удалось выполнить настройку (код \(proc.terminationStatus))")
+                            : msg
+                    }
+                    self.refresh(silent: true)
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.isBusy = false
+                    self.busyLabel = ""
+                    self.errorMessage = error.localizedDescription
+                    self.refresh(silent: true)
+                }
+            }
+        }
+    }
+
+    func copySetupCommand() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(terminalSetupCommand, forType: .string)
+        copiedSetupCmd = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            self?.copiedSetupCmd = false
+        }
+    }
+
+    var displayTun: String {
+        guard let t = status?.tun, !t.isEmpty else { return L("Disconnected", "Не подключён") }
+        return t
+    }
+
+    var tunConnected: Bool {
+        guard let t = status?.tun else { return false }
+        return !t.isEmpty
+    }
+
+    var displayIPCount: String {
+        guard let s = status else { return "—" }
+        if s.active {
+            return "\(s.vpn_ips) IP" + (s.direct_ips > 0 ? " (DIRECT: \(s.direct_ips))" : "")
+        }
+        if s.cached_vpn_ips > 0 {
+            return L("\(s.cached_vpn_ips) IP cached", "\(s.cached_vpn_ips) IP в кэше")
+        }
+        return "0 IP"
+    }
+}
+
+struct ContentView: View {
+    @ObservedObject var store: KillSwitchStore
+
+    var body: some View {
+        VStack(spacing: 14) {
+            heroHeader
+
+            if store.stateKind == .needsSetup {
+                setupCard
+            } else {
+                primaryActionButton
+                detailsCard
+                secondaryActionsRow
+            }
+
+            if let err = store.errorMessage {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        store.errorMessage = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(10)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+            }
+
+            Divider()
+
+            HStack {
+                Toggle(L("Show Menu Bar Icon", "Иконка в строке меню (menubar)"), isOn: $store.showMenubarIcon)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .font(.subheadline)
+            }
+        }
+        .padding(18)
+        .frame(width: 344)
+    }
+
+    private var heroHeader: some View {
+        VStack(spacing: 8) {
+            ZStack {
+                Circle()
+                    .fill(statusColor.opacity(0.16))
+                    .frame(width: 60, height: 60)
+                if store.isBusy {
+                    ProgressView()
+                        .controlSize(.regular)
+                } else {
+                    Image(systemName: statusSymbol)
+                        .font(.system(size: 28, weight: .semibold))
+                        .foregroundStyle(statusColor)
+                }
+            }
+
+            Text(store.isBusy ? store.busyLabel : statusTitle)
+                .font(.headline)
+
+            Text(statusSubtitle)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 2)
+    }
+
+    private var primaryActionButton: some View {
+        Button {
+            store.toggleKillSwitch()
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: store.stateKind == .on ? "lock.open.fill" : "lock.fill")
+                Text(store.stateKind == .on
+                     ? L("Disable Kill Switch", "Выключить Kill Switch")
+                     : L("Enable Kill Switch", "Включить Kill Switch"))
+                    .fontWeight(.semibold)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 4)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(store.stateKind == .on ? .red : .green)
+        .controlSize(.large)
+        .disabled(store.isBusy || store.stateKind == .loading)
+    }
+
+    private var detailsCard: some View {
+        VStack(spacing: 8) {
+            infoRow(
+                label: L("VPN Tunnel", "VPN-туннель"),
+                value: store.displayTun,
+                dotColor: store.tunConnected ? .green : .gray
+            )
+            Divider()
+            infoRow(
+                label: L("VPN Servers", "Серверы VPN"),
+                value: store.displayIPCount,
+                dotColor: nil
+            )
+            Divider()
+            infoRow(
+                label: L("pf Firewall", "Фаервол pf"),
+                value: pfBadgeText,
+                dotColor: store.stateKind == .on ? .green : (store.stateKind == .partial ? .orange : .gray)
+            )
+            Divider()
+            infoRow(
+                label: L("Updated", "Обновлено"),
+                value: store.lastUpdated,
+                dotColor: nil
+            )
+        }
+        .padding(12)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 1)
+        )
+    }
+
+    private func infoRow(label: String, value: String, dotColor: Color?) -> some View {
+        HStack {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+            HStack(spacing: 6) {
+                if let dot = dotColor {
+                    Circle()
+                        .fill(dot)
+                        .frame(width: 7, height: 7)
+                }
+                Text(value)
+                    .font(.caption.monospacedDigit())
+                    .fontWeight(.medium)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
+    }
+
+    private var secondaryActionsRow: some View {
+        HStack(spacing: 8) {
+            Button {
+                store.syncServers()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                    Text(L("Sync Server IPs", "Обновить IP (Sync)"))
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+            .disabled(store.isBusy)
+
+            Button {
+                store.refresh()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+            .help(L("Refresh status", "Обновить статус"))
+            .disabled(store.isBusy)
+        }
+    }
+
+    private var setupCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(L(
+                "One-time setup installs a root-owned helper and strict sudoers rule so you can toggle pf in 1 click without a password.",
+                "Нужна разовая системная настройка, чтобы приложение могло управлять фаерволом pf в 1 клик без пароля."
+            ))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+            Button {
+                store.runPrivilegedSetup()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "key.fill")
+                    Text(L("One-Click Setup (Admin Password)", "Настроить в 1 клик (пароль macOS)"))
+                        .fontWeight(.semibold)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 3)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(store.isBusy)
+
+            HStack(spacing: 8) {
+                Button {
+                    store.copySetupCommand()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: store.copiedSetupCmd ? "checkmark" : "doc.on.doc")
+                        Text(store.copiedSetupCmd
+                             ? L("Copied", "Скопировано")
+                             : L("Copy Terminal Command", "Команда для терминала"))
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button(L("Recheck", "Проверить")) {
+                    store.refresh()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(12)
+        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(Color.orange.opacity(0.35), lineWidth: 1)
+        )
+    }
+
+    private var statusColor: Color {
+        switch store.stateKind {
+        case .on: return .green
+        case .off: return .secondary
+        case .partial, .needsSetup: return .orange
+        case .loading: return .accentColor
+        }
+    }
+
+    private var statusSymbol: String {
+        switch store.stateKind {
+        case .on: return "lock.shield.fill"
+        case .off: return "shield.slash"
+        case .partial, .needsSetup: return "exclamationmark.shield.fill"
+        case .loading: return "shield"
+        }
+    }
+
+    private var statusTitle: String {
+        switch store.stateKind {
+        case .on: return L("Kill Switch Active", "Kill Switch включён")
+        case .off: return L("Kill Switch Off", "Kill Switch выключен")
+        case .partial: return L("Partially Active", "Включён частично")
+        case .needsSetup: return L("One-Time Setup Required", "Нужна разовая настройка")
+        case .loading: return L("Checking Status…", "Проверка статуса…")
+        }
+    }
+
+    private var statusSubtitle: String {
+        switch store.stateKind {
+        case .on: return L("All non-VPN & non-LAN traffic is blocked by pf", "Весь трафик вне VPN и LAN заблокирован ядром pf")
+        case .off: return L("Normal mode (only client-level protection active)", "Обычный режим (активна только защита VPN-клиента)")
+        case .partial: return L("pf rules partially loaded — click Enable to repair", "Правила pf загружены не полностью — нажмите «Включить»")
+        case .needsSetup: return L("Install the root-owned helper once to enable 1-click control", "Установите защищённый sudoers-хелпер один раз")
+        case .loading: return L("Inspecting kernel pf state…", "Читаю состояние фаервола pf…")
+        }
+    }
+
+    private var pfBadgeText: String {
+        switch store.stateKind {
+        case .on: return "LOCKED"
+        case .off: return "OFF"
+        case .partial: return "PARTIAL"
+        case .needsSetup: return "SETUP"
+        case .loading: return "…"
+        }
+    }
+}
+
+func makeAppIconImage(active: Bool?) -> NSImage {
+    let size = NSSize(width: 256, height: 256)
+    let img = NSImage(size: size)
+    img.lockFocus()
+    defer { img.unlockFocus() }
+
+    let rect = NSRect(x: 16, y: 16, width: 224, height: 224)
+    let path = NSBezierPath(roundedRect: rect, xRadius: 52, yRadius: 52)
+
+    let topColor: NSColor
+    let bottomColor: NSColor
+    if active == true {
+        topColor = NSColor(calibratedRed: 0.14, green: 0.78, blue: 0.42, alpha: 1.0)
+        bottomColor = NSColor(calibratedRed: 0.06, green: 0.54, blue: 0.30, alpha: 1.0)
+    } else if active == false {
+        topColor = NSColor(calibratedRed: 0.42, green: 0.45, blue: 0.50, alpha: 1.0)
+        bottomColor = NSColor(calibratedRed: 0.25, green: 0.28, blue: 0.33, alpha: 1.0)
+    } else {
+        topColor = NSColor(calibratedRed: 0.16, green: 0.52, blue: 0.94, alpha: 1.0)
+        bottomColor = NSColor(calibratedRed: 0.09, green: 0.33, blue: 0.72, alpha: 1.0)
+    }
+
+    NSGradient(starting: topColor, ending: bottomColor)?.draw(in: path, angle: -90)
+
+    let symbolName = (active == false) ? "shield.slash.fill" : "lock.shield.fill"
+    let cfg = NSImage.SymbolConfiguration(pointSize: 118, weight: .semibold)
+    if let sym = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+        .withSymbolConfiguration(cfg) {
+        let tinted = NSImage(size: sym.size)
+        tinted.lockFocus()
+        NSColor.white.set()
+        let symRect = NSRect(origin: .zero, size: sym.size)
+        sym.draw(in: symRect)
+        symRect.fill(using: .sourceAtop)
+        tinted.unlockFocus()
+
+        let drawRect = NSRect(
+            x: (size.width - sym.size.width) / 2.0,
+            y: (size.height - sym.size.height) / 2.0,
+            width: sym.size.width,
+            height: sym.size.height
+        )
+        tinted.draw(in: drawRect)
+    }
+    return img
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    let store = KillSwitchStore()
+    var window: NSWindow?
+    var statusItem: NSStatusItem?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        setupMainMenu()
+
+        let hosting = NSHostingController(rootView: ContentView(store: store))
+        if #available(macOS 13.0, *) {
+            hosting.sizingOptions = [.preferredContentSize]
+        }
+        let win = NSWindow(contentViewController: hosting)
+        win.title = "VPN Kill Switch"
+        win.styleMask = [.titled, .closable, .miniaturizable]
+        win.isReleasedWhenClosed = false
+        win.delegate = self
+        win.center()
+        win.setFrameAutosaveName("VPNKillSwitchMainWindow")
+        self.window = win
+
+        store.onStateChange = { [weak self] in
+            self?.syncChrome()
+        }
+
+        syncChrome()
+        store.startPolling()
+        showWindow()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showWindow()
+        return true
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        store.refresh(silent: true)
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        sender.orderOut(nil)
+        return false
+    }
+
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+        let appItem = NSMenuItem()
+        mainMenu.addItem(appItem)
+
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: L("Hide Window", "Скрыть окно"), action: #selector(hideWindowAction), keyEquivalent: "w")
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(withTitle: L("Quit VPN Kill Switch", "Закрыть VPN Kill Switch"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = appMenu
+        NSApp.mainMenu = mainMenu
+    }
+
+    @objc private func hideWindowAction() {
+        window?.orderOut(nil)
+    }
+
+    @objc private func showWindow() {
+        guard let win = window else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        win.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func menuToggleAction() {
+        store.toggleKillSwitch()
+    }
+
+    @objc private func menuSyncAction() {
+        store.syncServers()
+    }
+
+    @objc private func menuQuitAction() {
+        NSApp.terminate(nil)
+    }
+
+    private func syncChrome() {
+        switch store.stateKind {
+        case .on:
+            NSApp.applicationIconImage = makeAppIconImage(active: true)
+        case .off:
+            NSApp.applicationIconImage = makeAppIconImage(active: false)
+        default:
+            NSApp.applicationIconImage = makeAppIconImage(active: nil)
+        }
+
+        if store.showMenubarIcon {
+            if statusItem == nil {
+                statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+            }
+            updateStatusItem()
+        } else if let item = statusItem {
+            NSStatusBar.system.removeStatusItem(item)
+            statusItem = nil
+        }
+    }
+
+    private func updateStatusItem() {
+        guard let item = statusItem else { return }
+        if let btn = item.button {
+            let symName: String
+            switch store.stateKind {
+            case .on: symName = "lock.shield.fill"
+            case .off: symName = "shield.slash"
+            case .partial, .needsSetup: symName = "exclamationmark.shield"
+            case .loading: symName = "shield"
+            }
+            if let img = NSImage(systemSymbolName: symName, accessibilityDescription: "VPN Kill Switch") {
+                img.isTemplate = true
+                btn.image = img
+            }
+            btn.toolTip = store.stateKind == .on
+                ? L("VPN Kill Switch: LOCKED", "VPN Kill Switch: ВКЛЮЧЁН")
+                : L("VPN Kill Switch: OFF", "VPN Kill Switch: ВЫКЛЮЧЕН")
+        }
+
+        let menu = NSMenu()
+        let titleText: String
+        switch store.stateKind {
+        case .on: titleText = L("🟢 Kill Switch: LOCKED (\(store.displayIPCount))", "🟢 Kill Switch: ВКЛЮЧЁН (\(store.displayIPCount))")
+        case .off: titleText = L("⚪️ Kill Switch: OFF", "⚪️ Kill Switch: ВЫКЛЮЧЕН")
+        case .partial: titleText = L("🟡 Kill Switch: PARTIAL", "🟡 Kill Switch: ЧАСТИЧНО")
+        case .needsSetup: titleText = L("⚠️ One-time setup required", "⚠️ Нужна разовая настройка")
+        case .loading: titleText = L("Checking status…", "Проверка статуса…")
+        }
+        let statusEntry = NSMenuItem(title: titleText, action: nil, keyEquivalent: "")
+        statusEntry.isEnabled = false
+        menu.addItem(statusEntry)
+
+        let tunEntry = NSMenuItem(title: "VPN: \(store.displayTun)", action: nil, keyEquivalent: "")
+        tunEntry.isEnabled = false
+        menu.addItem(tunEntry)
+
+        menu.addItem(NSMenuItem.separator())
+
+        if store.stateKind != .needsSetup {
+            let toggleTitle = store.isBusy
+                ? store.busyLabel
+                : (store.stateKind == .on
+                   ? L("Disable Kill Switch", "Выключить Kill Switch")
+                   : L("Enable Kill Switch", "Включить Kill Switch"))
+            let toggleItem = NSMenuItem(title: toggleTitle, action: #selector(menuToggleAction), keyEquivalent: "")
+            toggleItem.target = self
+            toggleItem.isEnabled = !store.isBusy
+            menu.addItem(toggleItem)
+
+            let syncItem = NSMenuItem(title: L("Sync Server IPs", "Обновить IP серверов (Sync)"), action: #selector(menuSyncAction), keyEquivalent: "")
+            syncItem.target = self
+            syncItem.isEnabled = !store.isBusy
+            menu.addItem(syncItem)
+
+            menu.addItem(NSMenuItem.separator())
+        }
+
+        let openItem = NSMenuItem(title: L("Open Window", "Открыть окно"), action: #selector(showWindow), keyEquivalent: "")
+        openItem.target = self
+        menu.addItem(openItem)
+
+        let quitItem = NSMenuItem(title: L("Quit UI (pf unchanged)", "Закрыть UI (pf не меняется)"), action: #selector(menuQuitAction), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        item.menu = menu
+    }
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.run()

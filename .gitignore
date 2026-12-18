@@ -1,0 +1,9 @@
+.DS_Store
+*.pyc
+__pycache__/
+build/
+dist/
+*.app/
+*.dmg
+*.icns
+*.iconset/
