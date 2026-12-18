@@ -368,6 +368,7 @@ final class KillSwitchStore: ObservableObject {
 
     private static let dismissedPrefKey = "dismissedDirectSuggestions"
     private static let cachedSuggestionsPrefKey = "cachedDirectSuggestions"
+    private static let clearedAtPrefKey = "suggestionsClearedAt"
     private static let suggestionTTLSeconds: TimeInterval = 86_400 // 24 hours
 
     private var dismissedSuggestions: Set<String> {
@@ -396,6 +397,15 @@ final class KillSwitchStore: ObservableObject {
         suggestions.removeAll { $0.rootDomain == root }
         let remaining = loadCachedSuggestions().filter { $0.rootDomain != root }
         saveCachedSuggestions(remaining)
+    }
+
+    /// Clears the current suggestions list & 24h cache using a timestamp watermark so old log spam stays hidden
+    /// while any new timeouts from a freshly opened site immediately appear.
+    func clearAllSuggestions() {
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.clearedAtPrefKey)
+        saveCachedSuggestions([])
+        liveSuggestionSource.removeAll()
+        suggestions = []
     }
 
     private static func friendlyBrowserName(from procChunk: String) -> String? {
@@ -477,8 +487,10 @@ final class KillSwitchStore: ObservableObject {
         let dismissed = dismissedSuggestions
 
         // Start from persisted 24h suggestion cache so noisy background logs or log rotation don't erase recent items
+        let clearedAt = UserDefaults.standard.double(forKey: Self.clearedAtPrefKey)
         var merged: [String: DirectSuggestion] = [:]
         for item in loadCachedSuggestions() {
+            if item.lastSeen <= clearedAt { continue }
             if now - item.lastSeen > Self.suggestionTTLSeconds { continue }
             if Self.neverSuggestRoots.contains(item.rootDomain) { continue }
             if existing.contains(item.rootDomain) || existing.contains(item.sampleHost) { continue }
@@ -566,6 +578,7 @@ final class KillSwitchStore: ObservableObject {
 
         for ev in timeoutEvents {
             let evEpoch = ev.epoch ?? now
+            if evEpoch <= clearedAt { continue }
             if now - evEpoch > Self.suggestionTTLSeconds { continue }
             counts[ev.root, default: 0] += 1
             if samples[ev.root] == nil || ev.host != ev.root {
@@ -1134,6 +1147,24 @@ final class KillSwitchStore: ObservableObject {
         guard !isBusy else { return }
         let updated = directDomains.filter { $0.domain != domain }
         applyDirectDomainsUpdate(updated)
+    }
+
+    /// Reassigns `# from <parent>` grouping note only (instant, no routing/pf change needed).
+    func setDirectDomainParent(_ domain: String, parent: String?) {
+        guard !isBusy else { return }
+        guard let idx = directDomains.firstIndex(where: { $0.domain == domain }) else { return }
+        var updated = directDomains
+        if let p = parent, !p.isEmpty, p != domain {
+            updated[idx].note = "from \(p)"
+        } else {
+            updated[idx].note = nil
+        }
+        do {
+            try writeDirectDomainsFile(updated)
+            directDomains = updated
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
     private func applyDirectDomainsUpdate(_ updated: [DirectDomainEntry]) {
@@ -2170,6 +2201,26 @@ struct DirectDomainsSheet: View {
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 7)
+                            .contextMenu {
+                                if children.isEmpty {
+                                    let otherParents = groups.map { $0.entry.domain }.filter { $0 != entry.domain }
+                                    if !otherParents.isEmpty {
+                                        Menu(L("Move under…", "Переместить в группу…")) {
+                                            ForEach(otherParents, id: \.self) { p in
+                                                Button(p) {
+                                                    expandedParents.insert(p)
+                                                    store.setDirectDomainParent(entry.domain, parent: p)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if entry.note != nil {
+                                        Button(L("Clear note", "Убрать пометку")) {
+                                            store.setDirectDomainParent(entry.domain, parent: nil)
+                                        }
+                                    }
+                                }
+                            }
 
                             if isExpanded && !children.isEmpty {
                                 VStack(spacing: 0) {
@@ -2209,6 +2260,22 @@ struct DirectDomainsSheet: View {
                                         .padding(.leading, 22)
                                         .padding(.trailing, 10)
                                         .padding(.vertical, 5)
+                                        .contextMenu {
+                                            Button(L("Move to top level", "Вынести отдельно")) {
+                                                store.setDirectDomainParent(child.domain, parent: nil)
+                                            }
+                                            let otherParents = groups.map { $0.entry.domain }.filter { $0 != entry.domain && $0 != child.domain }
+                                            if !otherParents.isEmpty {
+                                                Menu(L("Move under…", "Переместить в группу…")) {
+                                                    ForEach(otherParents, id: \.self) { p in
+                                                        Button(p) {
+                                                            expandedParents.insert(p)
+                                                            store.setDirectDomainParent(child.domain, parent: p)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                                 .background(Color.secondary.opacity(0.05))
@@ -2239,6 +2306,18 @@ struct DirectDomainsSheet: View {
                             .foregroundStyle(.secondary)
                         Spacer()
                         Button {
+                            store.clearAllSuggestions()
+                        } label: {
+                            Text(L("Clear", "Очистить"))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help(L(
+                            "Clear list & collect fresh timeouts starting now",
+                            "Очистить список и собирать новые таймауты с чистого листа"
+                        ))
+                        Button {
                             store.scanVpnTimeoutSuggestions()
                         } label: {
                             Image(systemName: "arrow.clockwise")
@@ -2249,10 +2328,11 @@ struct DirectDomainsSheet: View {
                         .help(L("Rescan Clash log", "Пересканировать лог Clash"))
                     }
 
+                    let parentChoices = groupedDomains.map { $0.entry.domain }
                     ScrollView {
                         LazyVStack(spacing: 4) {
                             ForEach(store.suggestions) { item in
-                                HStack(spacing: 8) {
+                                HStack(spacing: 6) {
                                     VStack(alignment: .leading, spacing: 2) {
                                         HStack(spacing: 5) {
                                             Text(item.rootDomain)
@@ -2290,6 +2370,29 @@ struct DirectDomainsSheet: View {
                                     .controlSize(.mini)
                                     .disabled(store.isBusy)
 
+                                    if !parentChoices.isEmpty {
+                                        Menu {
+                                            Button(L("Add standalone (no group)", "Добавить отдельно (без группы)")) {
+                                                submitSpecific(item.rootDomain, note: nil)
+                                            }
+                                            Divider()
+                                            ForEach(parentChoices, id: \.self) { parent in
+                                                Button(L("Under \(parent)", "В группу \(parent)")) {
+                                                    expandedParents.insert(parent)
+                                                    submitSpecific(item.rootDomain, note: "from \(parent)")
+                                                }
+                                            }
+                                        } label: {
+                                            Image(systemName: "chevron.down")
+                                                .font(.system(size: 9, weight: .semibold))
+                                        }
+                                        .menuStyle(.borderlessButton)
+                                        .menuIndicator(.hidden)
+                                        .fixedSize()
+                                        .disabled(store.isBusy)
+                                        .help(L("Choose parent group…", "Выбрать группу…"))
+                                    }
+
                                     Button {
                                         store.dismissSuggestion(item.rootDomain)
                                     } label: {
@@ -2298,7 +2401,7 @@ struct DirectDomainsSheet: View {
                                             .foregroundStyle(.tertiary)
                                     }
                                     .buttonStyle(.plain)
-                                    .help(L("Dismiss", "Скрыть"))
+                                    .help(L("Dismiss forever", "Скрыть навсегда"))
                                 }
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 5)
