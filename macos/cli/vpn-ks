@@ -64,6 +64,11 @@ PF_CONF = Path("/etc/pf.conf")
 LAUNCHD_LABEL = "com.killswitch.vpn.boot"
 LAUNCHD_PLIST = Path(f"/Library/LaunchDaemons/{LAUNCHD_LABEL}.plist")
 BOOT_LOG = Path("/var/log/vpn-ks-boot.log")
+DNS_LAUNCHD_LABEL = "com.killswitch.vpn.dns"
+DNS_LAUNCHD_PLIST = Path(f"/Library/LaunchDaemons/{DNS_LAUNCHD_LABEL}.plist")
+DNS_LOG = Path("/var/log/vpn-ks-dns.log")
+DNS_BIN = "/usr/local/libexec/vpn-ks-dns"
+DNS_PORT = "10535"
 HELPER_BIN = "/usr/local/libexec/vpn-ks"
 APP_BUNDLE_ID = "com.killswitch.vpn.ui"
 
@@ -664,6 +669,98 @@ def cmd_boot_disable() -> int:
     return 0
 
 
+def is_dns_bridge_enabled() -> bool:
+    return DNS_LAUNCHD_PLIST.exists() and os.path.isfile(DNS_BIN)
+
+
+def _refresh_optional_vpn_hub() -> None:
+    """Refresh optional ~/vpn-hub providers so Mihomo nameserver-policy matches DNS bridge state."""
+    build_py = OPTIONAL_HUB_DIR / "scripts" / "build_config.py"
+    if not build_py.exists():
+        return
+    target_user = os.environ.get("SUDO_USER", "")
+    env = dict(os.environ)
+    env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    if target_user and target_user != "root":
+        subprocess.run(
+            ["sudo", "-u", target_user, "/usr/bin/env", f"PATH={env['PATH']}", "python3", str(build_py), "--providers-only"],
+            capture_output=True,
+        )
+    else:
+        subprocess.run(["python3", str(build_py), "--providers-only"], env=env, capture_output=True)
+
+
+def _clean_clashmi_dns_bridge_policy() -> None:
+    sc_path = CLASH_MI_DIR / "service_core_setting.json"
+    if not sc_path.exists():
+        return
+    try:
+        data = json.loads(sc_path.read_text(encoding="utf-8"))
+        dns = data.get("dns")
+        if isinstance(dns, dict):
+            pol = dns.get("nameserver-policy")
+            if isinstance(pol, dict):
+                target = f"127.0.0.1:{DNS_PORT}"
+                cleaned = {k: v for k, v in pol.items() if v != [target] and v != target}
+                if cleaned != pol:
+                    dns["nameserver-policy"] = cleaned or None
+                    if not cleaned:
+                        dns["direct-nameserver-follow-policy"] = False
+                    sc_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                    _chown_if_sudo(sc_path)
+    except Exception:
+        pass
+
+
+def cmd_dns_enable() -> int:
+    require_root("dns-enable")
+    if not os.path.isfile(DNS_BIN):
+        print(f"[ERR] {DNS_BIN} not found. Re-run setup/update from VPN Kill Switch.app.", file=sys.stderr)
+        return 1
+    target_user = os.environ.get("SUDO_USER", "") or HOME.name
+    plist_data = {
+        "Label": DNS_LAUNCHD_LABEL,
+        "AssociatedBundleIdentifiers": [APP_BUNDLE_ID],
+        "ProgramArguments": [DNS_BIN, "--user", target_user, "--port", DNS_PORT],
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "StandardErrorPath": str(DNS_LOG),
+    }
+    tmp_plist = Path(f"/tmp/{DNS_LAUNCHD_LABEL}.plist.tmp")
+    with open(tmp_plist, "wb") as f:
+        plistlib.dump(plist_data, f)
+    lint = subprocess.run(["plutil", "-lint", str(tmp_plist)], capture_output=True, text=True)
+    if lint.returncode != 0:
+        tmp_plist.unlink(missing_ok=True)
+        print(f"[ERR] Invalid DNS LaunchDaemon plist: {lint.stderr}", file=sys.stderr)
+        return lint.returncode
+    shutil.move(str(tmp_plist), str(DNS_LAUNCHD_PLIST))
+    os.chown(DNS_LAUNCHD_PLIST, 0, 0)
+    os.chmod(DNS_LAUNCHD_PLIST, 0o644)
+    subprocess.run(["launchctl", "bootout", f"system/{DNS_LAUNCHD_LABEL}"], capture_output=True)
+    boot = subprocess.run(["launchctl", "bootstrap", "system", str(DNS_LAUNCHD_PLIST)], capture_output=True, text=True)
+    if boot.returncode != 0:
+        print(f"[ERR] launchctl bootstrap failed: {boot.stderr}", file=sys.stderr)
+        return boot.returncode
+    subprocess.run(["launchctl", "enable", f"system/{DNS_LAUNCHD_LABEL}"], capture_output=True)
+    _refresh_optional_vpn_hub()
+    print(f"[OK] Direct DNS bridge enabled: 127.0.0.1:{DNS_PORT}")
+    return 0
+
+
+def cmd_dns_disable() -> int:
+    require_root("dns-disable")
+    subprocess.run(["launchctl", "bootout", f"system/{DNS_LAUNCHD_LABEL}"], capture_output=True)
+    if DNS_LAUNCHD_PLIST.exists():
+        DNS_LAUNCHD_PLIST.unlink()
+    if DNS_LOG.exists():
+        DNS_LOG.unlink()
+    _clean_clashmi_dns_bridge_policy()
+    _refresh_optional_vpn_hub()
+    print(f"[OK] Direct DNS bridge disabled and removed: {DNS_LAUNCHD_PLIST}")
+    return 0
+
+
 def cmd_off() -> int:
     require_root("off")
     subprocess.run(["pfctl", "-a", ANCHOR_NAME, "-F", "all"], capture_output=True)
@@ -677,6 +774,7 @@ def cmd_off() -> int:
 def cmd_status(as_json: bool = False) -> int:
     utun = find_mihomo_utun()
     boot_on = is_boot_enabled()
+    dns_on = is_dns_bridge_enabled()
     cached_vpn = 0
     if PF_VPN_SERVERS_LOCAL.exists():
         cached_vpn = len([l for l in PF_VPN_SERVERS_LOCAL.read_text(encoding="utf-8", errors="ignore").splitlines() if l.strip()])
@@ -689,6 +787,7 @@ def cmd_status(as_json: bool = False) -> int:
                 "anchor_wired": False,
                 "anchor_rules": False,
                 "boot_enabled": boot_on,
+                "dns_bridge_enabled": dns_on,
                 "tun": utun,
                 "vpn_ips": 0,
                 "cached_vpn_ips": cached_vpn,
@@ -698,6 +797,7 @@ def cmd_status(as_json: bool = False) -> int:
             return 0
         print(f"Mihomo TUN: {utun or 'inactive'}")
         print(f"Enable on startup: {'ON' if boot_on else 'OFF'}")
+        print(f"Direct DNS bridge: {'ON (127.0.0.1:' + DNS_PORT + ')' if dns_on else 'OFF'}")
         print("pf status: run with sudo (sudo vpn-ks status) to inspect active kernel rules.")
         if cached_vpn:
             print(f"Local VPN IP cache: {cached_vpn}")
@@ -728,6 +828,7 @@ def cmd_status(as_json: bool = False) -> int:
             "anchor_wired": wired,
             "anchor_rules": has_block,
             "boot_enabled": boot_on,
+            "dns_bridge_enabled": dns_on,
             "tun": utun,
             "vpn_ips": n_vpn,
             "cached_vpn_ips": cached_vpn,
@@ -738,6 +839,7 @@ def cmd_status(as_json: bool = False) -> int:
     print(f"Mihomo TUN: {utun or 'inactive'}")
     print(f"Kill Switch: {state_label}")
     print(f"Enable on startup: {'ON' if boot_on else 'OFF'}")
+    print(f"Direct DNS bridge: {'ON (127.0.0.1:' + DNS_PORT + ')' if dns_on else 'OFF'}")
     print(f"<vpn_servers>: {n_vpn} | <vpn_direct>: {n_dir}")
     return 0
 
@@ -745,6 +847,7 @@ def cmd_status(as_json: bool = False) -> int:
 def cmd_uninstall() -> int:
     require_root("uninstall")
     cmd_boot_disable()
+    cmd_dns_disable()
     subprocess.run(["pfctl", "-a", ANCHOR_NAME, "-F", "all"], capture_output=True)
     release_pf_enabled_token()
     for f in (ANCHOR_FILE, PF_TOKEN_FILE, PF_VPN_SERVERS_ETC, PF_DIRECT_ETC, BOOT_LOG):
@@ -760,7 +863,7 @@ def cmd_uninstall() -> int:
 
 
 def main() -> int:
-    valid_cmds = ("sync", "direct-sync", "on", "off", "boot", "boot-enable", "boot-disable", "status", "uninstall")
+    valid_cmds = ("sync", "direct-sync", "on", "off", "boot", "boot-enable", "boot-disable", "dns-enable", "dns-disable", "status", "uninstall")
     if len(sys.argv) < 2 or sys.argv[1] not in valid_cmds:
         print(__doc__)
         return 1
@@ -781,6 +884,10 @@ def main() -> int:
         return cmd_boot_enable()
     if cmd == "boot-disable":
         return cmd_boot_disable()
+    if cmd == "dns-enable":
+        return cmd_dns_enable()
+    if cmd == "dns-disable":
+        return cmd_dns_disable()
     if cmd == "status":
         return cmd_status(as_json=("--json" in sys.argv[2:]))
     if cmd == "uninstall":

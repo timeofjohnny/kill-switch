@@ -16,6 +16,7 @@ struct KSStatus: Decodable {
     let anchor_wired: Bool
     let anchor_rules: Bool
     let boot_enabled: Bool?
+    let dns_bridge_enabled: Bool?
     let tun: String
     let vpn_ips: Int
     let cached_vpn_ips: Int
@@ -72,6 +73,7 @@ final class KillSwitchStore: ObservableObject {
     @Published var stateKind: KSStateKind = .loading
     @Published var status: KSStatus?
     @Published var bootEnabled: Bool = false
+    @Published var dnsBridgeEnabled: Bool = false
     @Published var helperNeedsUpdate: Bool = false
     @Published var directDomains: [DirectDomainEntry] = []
     @Published var suggestions: [DirectSuggestion] = []
@@ -165,7 +167,6 @@ final class KillSwitchStore: ObservableObject {
         let cliOutdated = !FileManager.default.contentsEqual(atPath: bundled, andPath: helper)
         let dnsOutdated = FileManager.default.fileExists(atPath: bundledDnsPath) && (
             !FileManager.default.isExecutableFile(atPath: Self.privilegedDnsPath)
-            || !FileManager.default.fileExists(atPath: Self.dnsDaemonPlistPath)
             || !FileManager.default.contentsEqual(atPath: bundledDnsPath, andPath: Self.privilegedDnsPath)
         )
         helperNeedsUpdate = cliOutdated || dnsOutdated
@@ -1178,6 +1179,7 @@ final class KillSwitchStore: ObservableObject {
             }
             self.status = parsed
             self.bootEnabled = parsed.boot_enabled ?? false
+            self.dnsBridgeEnabled = parsed.dns_bridge_enabled ?? false
             switch parsed.state {
             case "on":
                 self.stateKind = .on
@@ -1242,6 +1244,44 @@ final class KillSwitchStore: ObservableObject {
                         ? L("Sync failed (exit \(res.exitCode))", "Ошибка синхронизации (код \(res.exitCode))")
                         : msg
                 }
+            }
+            self.refresh(silent: true)
+        }
+    }
+
+    func setDnsBridgeEnabled(_ enable: Bool) {
+        guard !isBusy else { return }
+        let cmd = enable ? "dns-enable" : "dns-disable"
+        if helperNeedsUpdate {
+            runPrivilegedSetup(thenRun: [cmd])
+            return
+        }
+        isBusy = true
+        busyLabel = enable
+            ? L("Enabling Direct DNS Bridge…", "Включаю DNS-мост…")
+            : L("Disabling Direct DNS Bridge…", "Выключаю DNS-мост…")
+        errorMessage = nil
+        directNotice = nil
+        onStateChange?()
+
+        runHelper([cmd]) { [weak self] res in
+            guard let self = self else { return }
+            self.isBusy = false
+            self.busyLabel = ""
+            if res.exitCode != 0 {
+                if res.stderr.contains("password is required") || res.stderr.contains("helper_missing") {
+                    self.runPrivilegedSetup(thenRun: [cmd])
+                    return
+                }
+                let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.errorMessage = msg.isEmpty
+                    ? L("DNS bridge toggle failed (exit \(res.exitCode))", "Ошибка переключения DNS-моста (код \(res.exitCode))")
+                    : msg
+            } else {
+                self.dnsBridgeEnabled = enable
+                self.directNotice = enable
+                    ? L("Direct DNS Bridge enabled — reconnect Clash Mi to apply.", "DNS-мост включён — переподключите Clash Mi.")
+                    : L("Direct DNS Bridge disabled — reconnect Clash Mi to apply.", "DNS-мост выключен — переподключите Clash Mi.")
             }
             self.refresh(silent: true)
         }
@@ -1822,6 +1862,37 @@ struct DirectDomainsSheet: View {
                 .keyboardShortcut(.cancelAction)
             }
 
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L("Pre-dial DNS Bridge (Fast CDN)", "DNS-мост для Direct (быстрый CDN)"))
+                        .font(.caption)
+                        .fontWeight(.semibold)
+                    Text(L(
+                        "Syncs rotating CDN IPs to pf before connect (127.0.0.1:10535)",
+                        "Добавляет IP динамических CDN в pf до подключения (127.0.0.1:10535)"
+                    ))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                }
+                Spacer()
+                Toggle("", isOn: Binding(
+                    get: { store.dnsBridgeEnabled },
+                    set: { val in store.setDnsBridgeEnabled(val) }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .disabled(store.isBusy)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 1)
+            )
+
             HStack(spacing: 8) {
                 TextField(L("example.com", "sberbank.ru"), text: $inputText)
                     .textFieldStyle(.roundedBorder)
@@ -2153,7 +2224,7 @@ struct DirectDomainsSheet: View {
             }
         }
         .padding(16)
-        .frame(width: 410, height: store.suggestions.isEmpty ? 360 : 480)
+        .frame(width: 410, height: store.suggestions.isEmpty ? 410 : 525)
     }
 
     private func suggestionSubtitle(_ item: DirectSuggestion) -> String {

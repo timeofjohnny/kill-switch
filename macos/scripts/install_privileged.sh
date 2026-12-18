@@ -52,9 +52,13 @@ ln -sf "${DST_HELPER}" "${DST_BIN}"
 echo "[OK] Installed root-owned helper: ${DST_HELPER} (+ symlink ${DST_BIN})"
 
 if [[ -n "${SRC_DNS}" && -f "${SRC_DNS}" ]]; then
+  HAD_DNS_BIN=0
+  [[ -f "${DST_DNS}" ]] && HAD_DNS_BIN=1
   install -o root -g wheel -m 755 "${SRC_DNS}" "${DST_DNS}"
-  TMP_PLIST="$(mktemp /tmp/kill-switch-dns-plist.XXXXXX)"
-  cat > "${TMP_PLIST}" <<PLIST
+  # Enable daemon on fresh DNS bridge install, or reload if already enabled (respect user's OFF toggle on updates)
+  if [[ "${HAD_DNS_BIN}" -eq 0 || -f "${DNS_PLIST}" ]]; then
+    TMP_PLIST="$(mktemp /tmp/kill-switch-dns-plist.XXXXXX)"
+    cat > "${TMP_PLIST}" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -82,13 +86,16 @@ if [[ -n "${SRC_DNS}" && -f "${SRC_DNS}" ]]; then
 </dict>
 </plist>
 PLIST
-  plutil -lint "${TMP_PLIST}" >/dev/null
-  install -o root -g wheel -m 644 "${TMP_PLIST}" "${DNS_PLIST}"
-  rm -f "${TMP_PLIST}"
-  launchctl bootout system/com.killswitch.vpn.dns >/dev/null 2>&1 || true
-  launchctl bootstrap system "${DNS_PLIST}"
-  launchctl enable system/com.killswitch.vpn.dns >/dev/null 2>&1 || true
-  echo "[OK] Installed & started DNS-to-pf bridge daemon: ${DST_DNS} (127.0.0.1:10535)"
+    plutil -lint "${TMP_PLIST}" >/dev/null
+    install -o root -g wheel -m 644 "${TMP_PLIST}" "${DNS_PLIST}"
+    rm -f "${TMP_PLIST}"
+    launchctl bootout system/com.killswitch.vpn.dns >/dev/null 2>&1 || true
+    launchctl bootstrap system "${DNS_PLIST}"
+    launchctl enable system/com.killswitch.vpn.dns >/dev/null 2>&1 || true
+    echo "[OK] Installed & started DNS-to-pf bridge daemon: ${DST_DNS} (127.0.0.1:10535)"
+  else
+    echo "[OK] Updated DNS-to-pf bridge binary (daemon kept disabled per user toggle): ${DST_DNS}"
+  fi
 fi
 
 TMP_SUDOERS="$(mktemp /tmp/kill-switch-sudoers.XXXXXX)"
@@ -96,7 +103,7 @@ trap 'rm -f "${TMP_SUDOERS}"' EXIT
 
 cat > "${TMP_SUDOERS}" <<EOF
 # VPN Kill Switch — strictly scoped passwordless access to root-owned helper only
-${TARGET_USER} ALL=(root) NOPASSWD: ${DST_HELPER} on, ${DST_HELPER} off, ${DST_HELPER} status, ${DST_HELPER} status --json, ${DST_HELPER} sync, ${DST_HELPER} direct-sync, ${DST_HELPER} boot-enable, ${DST_HELPER} boot-disable
+${TARGET_USER} ALL=(root) NOPASSWD: ${DST_HELPER} on, ${DST_HELPER} off, ${DST_HELPER} status, ${DST_HELPER} status --json, ${DST_HELPER} sync, ${DST_HELPER} direct-sync, ${DST_HELPER} boot-enable, ${DST_HELPER} boot-disable, ${DST_HELPER} dns-enable, ${DST_HELPER} dns-disable
 EOF
 chmod 440 "${TMP_SUDOERS}"
 
