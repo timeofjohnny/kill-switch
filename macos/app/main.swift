@@ -31,6 +31,12 @@ enum KSStateKind {
     case loading
 }
 
+struct DirectDomainEntry: Identifiable, Equatable {
+    var id: String { domain }
+    let domain: String
+    var enabled: Bool
+}
+
 struct CommandResult {
     let exitCode: Int32
     let stdout: String
@@ -44,7 +50,7 @@ final class KillSwitchStore: ObservableObject {
     @Published var stateKind: KSStateKind = .loading
     @Published var status: KSStatus?
     @Published var bootEnabled: Bool = false
-    @Published var directDomains: [String] = []
+    @Published var directDomains: [DirectDomainEntry] = []
     @Published var directNotice: String?
     @Published var isBusy: Bool = false
     @Published var busyLabel: String = ""
@@ -209,6 +215,18 @@ final class KillSwitchStore: ObservableObject {
         return FileManager.default.fileExists(atPath: p) ? p : nil
     }
 
+    static let pausedPrefix = "# [off] "
+
+    var activeDirectDomainsCount: Int {
+        directDomains.filter { $0.enabled }.count
+    }
+
+    var directDomainsBadgeText: String {
+        let active = activeDirectDomainsCount
+        let total = directDomains.count
+        return active == total ? "\(active)" : "\(active)/\(total)"
+    }
+
     func loadDirectDomains() {
         let url = directDomainsFileURL
         guard let content = try? String(contentsOf: url, encoding: .utf8) else {
@@ -216,14 +234,25 @@ final class KillSwitchStore: ObservableObject {
             return
         }
         var seen = Set<String>()
-        var result: [String] = []
+        var result: [DirectDomainEntry] = []
         for rawLine in content.components(separatedBy: .newlines) {
-            let clean = rawLine.components(separatedBy: "#").first?
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix(Self.pausedPrefix) {
+                let rest = String(trimmed.dropFirst(Self.pausedPrefix.count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                if !rest.isEmpty && !seen.contains(rest) {
+                    seen.insert(rest)
+                    result.append(DirectDomainEntry(domain: rest, enabled: false))
+                }
+                continue
+            }
+            let clean = trimmed.components(separatedBy: "#").first?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .lowercased() ?? ""
             if !clean.isEmpty && !seen.contains(clean) {
                 seen.insert(clean)
-                result.append(clean)
+                result.append(DirectDomainEntry(domain: clean, enabled: true))
             }
         }
         directDomains = result
@@ -280,7 +309,7 @@ final class KillSwitchStore: ObservableObject {
         return parts.suffix(rootCount).joined(separator: ".")
     }
 
-    private func writeDirectDomainsFile(_ domains: [String]) throws {
+    private func writeDirectDomainsFile(_ entries: [DirectDomainEntry]) throws {
         let url = directDomainsFileURL
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
 
@@ -288,7 +317,7 @@ final class KillSwitchStore: ObservableObject {
         if let existing = try? String(contentsOf: url, encoding: .utf8) {
             for line in existing.components(separatedBy: .newlines) {
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
-                if trimmed.hasPrefix("#") {
+                if trimmed.hasPrefix("#") && !trimmed.hasPrefix(Self.pausedPrefix) {
                     headerComments.append(line)
                 }
             }
@@ -303,7 +332,9 @@ final class KillSwitchStore: ObservableObject {
         if !outLines.isEmpty {
             outLines.append("")
         }
-        outLines.append(contentsOf: domains)
+        for entry in entries {
+            outLines.append(entry.enabled ? entry.domain : "\(Self.pausedPrefix)\(entry.domain)")
+        }
         let text = outLines.joined(separator: "\n") + "\n"
         try text.write(to: url, atomically: true, encoding: .utf8)
     }
@@ -313,22 +344,37 @@ final class KillSwitchStore: ObservableObject {
         guard let domain = Self.normalizeDomain(rawInput) else {
             return L("Enter a valid domain (e.g. example.com)", "Введите корректный домен (например, sberbank.ru)")
         }
-        if directDomains.contains(domain) {
-            return L("Already in list: \(domain)", "Домен уже есть в списке: \(domain)")
+        if let idx = directDomains.firstIndex(where: { $0.domain == domain }) {
+            if directDomains[idx].enabled {
+                return L("Already in list: \(domain)", "Домен уже есть в списке: \(domain)")
+            }
+            var updated = directDomains
+            updated[idx].enabled = true
+            applyDirectDomainsUpdate(updated)
+            return nil
         }
         var updated = directDomains
-        updated.append(domain)
+        updated.append(DirectDomainEntry(domain: domain, enabled: true))
         applyDirectDomainsUpdate(updated)
         return nil
     }
 
-    func removeDirectDomain(_ domain: String) {
+    func setDirectDomainEnabled(_ domain: String, enabled: Bool) {
         guard !isBusy else { return }
-        let updated = directDomains.filter { $0 != domain }
+        guard let idx = directDomains.firstIndex(where: { $0.domain == domain }),
+              directDomains[idx].enabled != enabled else { return }
+        var updated = directDomains
+        updated[idx].enabled = enabled
         applyDirectDomainsUpdate(updated)
     }
 
-    private func applyDirectDomainsUpdate(_ updated: [String]) {
+    func removeDirectDomain(_ domain: String) {
+        guard !isBusy else { return }
+        let updated = directDomains.filter { $0.domain != domain }
+        applyDirectDomainsUpdate(updated)
+    }
+
+    private func applyDirectDomainsUpdate(_ updated: [DirectDomainEntry]) {
         do {
             try writeDirectDomainsFile(updated)
         } catch {
@@ -848,7 +894,7 @@ struct ContentView: View {
                     Image(systemName: "globe")
                     Text(L("Direct Domains", "Исключения доменов"))
                     Spacer()
-                    Text("\(store.directDomains.count)")
+                    Text(store.directDomainsBadgeText)
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                     Image(systemName: "chevron.right")
@@ -1102,27 +1148,38 @@ struct DirectDomainsSheet: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(store.directDomains, id: \.self) { domain in
-                            HStack {
-                                Text(domain)
+                        ForEach(store.directDomains) { entry in
+                            HStack(spacing: 8) {
+                                Toggle("", isOn: Binding(
+                                    get: { entry.enabled },
+                                    set: { val in store.setDirectDomainEnabled(entry.domain, enabled: val) }
+                                ))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.mini)
+                                .disabled(store.isBusy)
+
+                                Text(entry.domain)
                                     .font(.system(.subheadline, design: .monospaced))
+                                    .foregroundStyle(entry.enabled ? .primary : .tertiary)
+                                    .strikethrough(!entry.enabled)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                                 Spacer()
                                 Button {
-                                    store.removeDirectDomain(domain)
+                                    store.removeDirectDomain(entry.domain)
                                 } label: {
                                     Image(systemName: "trash")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
                                 .buttonStyle(.plain)
-                                .help(L("Remove \(domain)", "Удалить \(domain)"))
+                                .help(L("Remove \(entry.domain)", "Удалить \(entry.domain)"))
                                 .disabled(store.isBusy)
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 7)
-                            if domain != store.directDomains.last {
+                            if entry.id != store.directDomains.last?.id {
                                 Divider().padding(.leading, 10)
                             }
                         }
