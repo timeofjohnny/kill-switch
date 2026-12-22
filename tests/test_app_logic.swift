@@ -20,6 +20,7 @@ enum AppLogicTests {
         testParentGroupingAndCycleSafety()
         testLogParsingAndSuggestionFiltering()
         testPrivacyNeverSuggestGuard()
+        testDiscoverShareableFiles()
 
         print("Swift app logic tests: \(passed) passed, \(failed) failed.")
         if failed > 0 { exit(1) }
@@ -108,5 +109,27 @@ enum AppLogicTests {
         for allowed in ["cdn-example.net", "media-shop.example", "bank-static.test"] {
             expect(!KillSwitchStore.neverSuggestRoots.contains(allowed), "neverSuggestRoots allows \(allowed)")
         }
+    }
+
+    private static func testDiscoverShareableFiles() {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("ks-share-test-\(UUID().uuidString)")
+        let rulesDir = tmp.appendingPathComponent("rules")
+        let directURL = rulesDir.appendingPathComponent("direct-domains.txt")
+        defer { try? fm.removeItem(at: tmp) }
+
+        // Empty directory -> empty list
+        expect(KillSwitchStore.discoverShareableFiles(hubDir: tmp, directDomainsURL: directURL).isEmpty, "no files -> empty share list")
+
+        try? fm.createDirectory(at: rulesDir, withIntermediateDirectories: true)
+        fm.createFile(atPath: directURL.path, contents: Data("example.com\n".utf8))
+        fm.createFile(atPath: tmp.appendingPathComponent("master-ios.yaml").path, contents: Data("mode: rule\n".utf8))
+        fm.createFile(atPath: tmp.appendingPathComponent("clashmi-ios.backup.zip").path, contents: Data("PK".utf8))
+
+        let items = KillSwitchStore.discoverShareableFiles(hubDir: tmp, directDomainsURL: directURL)
+        expect(items.count == 3, "discovers exactly 3 existing shareable files")
+        expect(items.first?.filename == "clashmi-ios.backup.zip", "iPhone backup appears first")
+        expect(items[1].filename == "master-ios.yaml", "iPhone profile appears second")
+        expect(items[2].filename == "direct-domains.txt", "direct domains file appears last")
     }
 }

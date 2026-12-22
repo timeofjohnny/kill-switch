@@ -58,6 +58,14 @@ struct DirectSuggestion: Identifiable, Equatable, Codable {
     let lastSeen: TimeInterval
 }
 
+struct ShareableConfigItem: Identifiable, Equatable {
+    var id: String { url.path }
+    let title: String
+    let filename: String
+    let icon: String
+    let url: URL
+}
+
 struct CommandResult {
     let exitCode: Int32
     let stdout: String
@@ -936,6 +944,100 @@ final class KillSwitchStore: ObservableObject {
         return FileManager.default.fileExists(atPath: p) ? p : nil
     }
 
+    var vpnHubDirURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("vpn-hub")
+    }
+
+    /// Discovers exportable config/backup files currently present on disk (pure helper, unit-tested).
+    static func discoverShareableFiles(hubDir: URL, directDomainsURL: URL) -> [ShareableConfigItem] {
+        let fm = FileManager.default
+        let candidates: [(URL, String, String)] = [
+            (
+                hubDir.appendingPathComponent("clashmi-ios.backup.zip"),
+                L("iPhone Full Backup (Clash Mi .zip)", "Полный бэкап iPhone (Clash Mi .zip)"),
+                "iphone"
+            ),
+            (
+                hubDir.appendingPathComponent("master-ios.yaml"),
+                L("iPhone Profile (.yaml)", "Профиль iPhone (.yaml)"),
+                "doc.text"
+            ),
+            (
+                hubDir.appendingPathComponent("master-clashmi.yaml"),
+                L("macOS Profile (Clash Mi .yaml)", "Профиль macOS (Clash Mi .yaml)"),
+                "laptopcomputer"
+            ),
+            (
+                hubDir.appendingPathComponent("master.yaml"),
+                L("Desktop / Verge Profile (.yaml)", "Профиль Verge / VPS (.yaml)"),
+                "desktopcomputer"
+            ),
+            (
+                directDomainsURL,
+                L("Direct Domains (.txt)", "Список Direct-доменов (.txt)"),
+                "globe"
+            ),
+        ]
+        var seen: Set<String> = []
+        var items: [ShareableConfigItem] = []
+        for (url, title, icon) in candidates {
+            let stdPath = url.standardizedFileURL.path
+            guard !seen.contains(stdPath), fm.fileExists(atPath: stdPath) else { continue }
+            seen.insert(stdPath)
+            items.append(ShareableConfigItem(
+                title: title,
+                filename: url.lastPathComponent,
+                icon: icon,
+                url: url
+            ))
+        }
+        return items
+    }
+
+    var availableShareItems: [ShareableConfigItem] {
+        Self.discoverShareableFiles(hubDir: vpnHubDirURL, directDomainsURL: directDomainsFileURL)
+    }
+
+    var shareFolderURL: URL {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: vpnHubDirURL.path) {
+            return vpnHubDirURL
+        }
+        return directDomainsFileURL.deletingLastPathComponent()
+    }
+
+    /// Opens macOS native Share Sheet (AirDrop, Mail, Messages, etc.) anchored near the cursor.
+    func shareFile(_ url: URL) {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            errorMessage = L("File not found: \(url.lastPathComponent)", "Файл не найден: \(url.lastPathComponent)")
+            return
+        }
+        let mouseScreen = NSEvent.mouseLocation
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+            guard let win = NSApp.keyWindow ?? NSApp.windows.first(where: { $0.isVisible }),
+                  let view = win.contentView else {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+                return
+            }
+            let winPt = win.convertPoint(fromScreen: mouseScreen)
+            let viewPt = view.convert(winPt, from: nil)
+            let clampedX = min(max(viewPt.x, 12), max(12, view.bounds.width - 12))
+            let clampedY = min(max(viewPt.y, 12), max(12, view.bounds.height - 12))
+            let anchor = NSRect(x: clampedX - 1, y: clampedY - 1, width: 2, height: 2)
+            let picker = NSSharingServicePicker(items: [url])
+            picker.show(relativeTo: anchor, of: view, preferredEdge: .minY)
+        }
+    }
+
+    func revealShareFolderInFinder() {
+        let folder = shareFolderURL
+        if let first = availableShareItems.first {
+            NSWorkspace.shared.activateFileViewerSelecting([first.url])
+        } else {
+            NSWorkspace.shared.open(folder)
+        }
+    }
+
     static let pausedPrefix = "# [off] "
 
     var activeDirectDomainsCount: Int {
@@ -1769,18 +1871,25 @@ struct ContentView: View {
 
     private var secondaryActionsRow: some View {
         VStack(spacing: 8) {
-            Button {
-                store.syncServers()
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "arrow.triangle.2.circlepath")
-                    Text(L("Sync Server IPs", "Обновить IP (Sync)"))
+            HStack(spacing: 8) {
+                Button {
+                    store.syncServers()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                        Text(L("Sync Server IPs", "Обновить IP (Sync)"))
+                    }
+                    .frame(maxWidth: .infinity)
                 }
-                .frame(maxWidth: .infinity)
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
+                .disabled(store.isBusy)
+
+                let shareItems = store.availableShareItems
+                if !shareItems.isEmpty {
+                    ShareConfigMenu(store: store, items: shareItems, compact: false)
+                }
             }
-            .buttonStyle(.bordered)
-            .controlSize(.regular)
-            .disabled(store.isBusy)
 
             Button {
                 store.directNotice = nil
@@ -1915,6 +2024,46 @@ struct ContentView: View {
     }
 }
 
+struct ShareConfigMenu: View {
+    @ObservedObject var store: KillSwitchStore
+    let items: [ShareableConfigItem]
+    let compact: Bool
+
+    var body: some View {
+        Menu {
+            ForEach(items) { item in
+                Button {
+                    store.shareFile(item.url)
+                } label: {
+                    Label(item.title, systemImage: item.icon)
+                }
+            }
+            Divider()
+            Button {
+                store.revealShareFolderInFinder()
+            } label: {
+                Label(L("Show in Finder", "Показать в Finder"), systemImage: "folder")
+            }
+        } label: {
+            if compact {
+                Image(systemName: "square.and.arrow.up")
+            } else {
+                HStack(spacing: 5) {
+                    Image(systemName: "square.and.arrow.up")
+                    Text(L("Share", "Поделиться"))
+                }
+            }
+        }
+        .menuStyle(.borderedButton)
+        .fixedSize()
+        .disabled(store.isBusy)
+        .help(L(
+            "Share VPN configs or iPhone backup via AirDrop, Mail, etc.",
+            "Отправить конфиг или бэкап iPhone через AirDrop и др."
+        ))
+    }
+}
+
 struct DirectDomainsSheet: View {
     @ObservedObject var store: KillSwitchStore
     @Environment(\.dismiss) private var dismiss
@@ -1974,6 +2123,10 @@ struct DirectDomainsSheet: View {
                         .truncationMode(.middle)
                 }
                 Spacer()
+                let shareItems = store.availableShareItems
+                if !shareItems.isEmpty {
+                    ShareConfigMenu(store: store, items: shareItems, compact: true)
+                }
                 Button(L("Done", "Готово")) {
                     dismiss()
                 }
